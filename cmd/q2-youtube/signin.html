@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign the Q2 in to YouTube Music</title>
+<style>
+  :root { color-scheme: light dark; --accent: #e5484d; }
+  body { font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; max-width: 640px; margin: 0 auto; padding: 24px 18px 48px; }
+  h1 { font-size: 1.4rem; margin: 0 0 4px; }
+  p.lead { margin-top: 0; opacity: .75; }
+  ol { padding-left: 1.2em; } li { margin: 6px 0; }
+  code { background: rgba(127,127,127,.15); padding: 1px 5px; border-radius: 4px; font-size: .92em; }
+  label { display: block; font-weight: 600; margin: 18px 0 6px; }
+  textarea, input { width: 100%; box-sizing: border-box; font: 14px ui-monospace, Menlo, Consolas, monospace; padding: 10px; border: 1px solid rgba(127,127,127,.5); border-radius: 8px; background: transparent; color: inherit; }
+  textarea { height: 140px; resize: vertical; }
+  .row { display: flex; gap: 12px; } .row > div { flex: 1; }
+  button { margin-top: 20px; width: 100%; padding: 13px; font-size: 1rem; font-weight: 600; border: 0; border-radius: 10px; background: var(--accent); color: #fff; cursor: pointer; }
+  button:disabled { opacity: .5; }
+  #msg { margin-top: 16px; padding: 12px; border-radius: 8px; display: none; }
+  #msg.ok { display: block; background: rgba(48,164,108,.18); }
+  #msg.err { display: block; background: rgba(229,72,77,.18); }
+  details { margin-top: 10px; } summary { cursor: pointer; font-weight: 600; }
+  .small { font-size: .88rem; opacity: .75; }
+</style>
+</head>
+<body>
+<h1>Sign the Q2 in to YouTube Music</h1>
+<p class="lead">The Q2 uses your browser's YouTube Music sign-in. Copy it once from a computer; it stays on the Q2's card only.</p>
+
+<ol>
+  <li>On a computer, open <code>music.youtube.com</code> and make sure you're signed in.</li>
+  <li>Press <code>F12</code> (Mac: <code>⌥⌘I</code>) and open the <b>Network</b> tab. Type <code>browse</code> in its filter box.</li>
+  <li>Click <b>Library</b> on the page, then click the <code>browse</code> request that appears.</li>
+  <li>Under <b>Request Headers</b>, find <b>cookie:</b>, right-click its value and copy it.
+    <span class="small">(Or right-click the request → Copy → Copy as cURL: that works too.)</span></li>
+  <li>Paste it below. If this page is on your phone, open the same address on the computer instead and type the PIN.</li>
+</ol>
+
+<form id="f">
+  <label for="cookie">Cookie</label>
+  <textarea id="cookie" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="SID=…; HSID=…; SAPISID=…; __Secure-3PAPISID=…"></textarea>
+  <div class="row">
+    <div id="pinbox">
+      <label for="pin">PIN on the Q2</label>
+      <input id="pin" inputmode="numeric" autocomplete="one-time-code" maxlength="6">
+    </div>
+    <div>
+      <label for="au">Account number</label>
+      <input id="au" inputmode="numeric" value="0" maxlength="2">
+    </div>
+  </div>
+  <p class="small">Account number: 0 unless you're signed in to several Google accounts in that browser (the one in <code>/u/1/</code> is 1).</p>
+  <button id="go" type="submit">Sign In</button>
+</form>
+<div id="msg"></div>
+
+<details>
+  <summary>Is this safe?</summary>
+  <p class="small">The cookie lets the Q2 act as your YouTube Music account, as your browser does. It is sent only to the Q2 on your Wi-Fi, saved in the card's <code>.youtube/userdata/auth.json</code>, and used only to talk to YouTube. Signing out of YouTube in that browser ends it; so does Sign Out in the Q2's Settings. If you lose the card, sign out of other sessions in your Google account.</p>
+</details>
+
+<script>
+const key = new URLSearchParams(location.search).get("k") || "";
+if (key) document.getElementById("pinbox").style.display = "none";
+const msg = document.getElementById("msg");
+document.getElementById("f").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const go = document.getElementById("go");
+  go.disabled = true; go.textContent = "Checking with YouTube…";
+  msg.className = ""; msg.textContent = "";
+  try {
+    const r = await fetch("/api/signin", {method: "POST", headers: {"Content-Type": "application/json", "X-Q2": "1"},
+      body: JSON.stringify({Key: key || document.getElementById("pin").value.trim(),
+        Cookie: document.getElementById("cookie").value, AuthUser: document.getElementById("au").value.trim()})});
+    const j = await r.json();
+    msg.className = j.ok ? "ok" : "err"; msg.textContent = j.msg;
+    if (j.ok) { document.getElementById("f").style.display = "none"; }
+  } catch (err) {
+    msg.className = "err"; msg.textContent = "The Q2 didn't answer. Is it still on the sign-in page?";
+  }
+  go.disabled = false; go.textContent = "Sign In";
+});
+</script>
+</body>
+</html>

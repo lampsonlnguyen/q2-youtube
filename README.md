@@ -1,47 +1,79 @@
 # YouTube for Q2 Pod
 
-A Q2 Pod card app for watching public YouTube videos on the Shanling Q2. Search
-by title in the native Streaming menu. The desktop companion prepares a
-small MP4 over Wi-Fi. Play the saved file in the Q2 Pod Videos app.
+YouTube as a music player on the Shanling Q2. Search any video or YouTube Music song, stream its
+audio and save it to the card. It runs on the Q2 alone: no computer, and no account needed.
+
+It opens from **Streaming → YouTube** and needs Q2 Pod 2.0 or later.
+
+> **Status:** 2.0.0 passes its tests against a simulated YouTube and firmware. It hasn't yet been
+> played on a real Q2 against live YouTube.
+
+## What it does
+
+- **Search** all of YouTube (covers, live sets, mixes), or YouTube Music's songs. Each search has
+  the other kind one press away, and recent searches are kept.
+- **Streaming** through the Q2's own player, with Now Playing, seeking and covers: 128 kbps AAC, or Opus.
+- **Autoplay.** A search result is followed by music like it, for as long as you listen.
+- **Favorites** with Now Playing's heart, and **Recently Played**.
+- **Downloads** as tagged M4A files in `YouTube/<Channel>/`, which the Q2's library scans in.
+- **Hold Play/Pause** on a song for Start Radio, Favorite and Download. Now Playing's ⋯ has the same.
+- **An account, if you want one:** your YouTube Music library, Liked Songs and playlists.
+
+Live streams, Shorts and videos that need a sign-in or an age check don't play.
+
+## Install
+
+Unzip `q2-youtube-v2.0.0.zip` at the root of the microSD card. It makes a hidden `.youtube` folder.
+It installs over version 1, whose PC companion is no longer used. Videos that version saved stay in
+`Videos/YouTube`.
+
+## Account (optional)
+
+**Account → Sign In**, then press it again for the address and PIN. Open the address on a computer on
+the same Wi-Fi and paste your browser's YouTube Music cookie, as the page explains. Or copy a
+`cookies.txt` to the card's `.youtube` folder and open the app: it is read once and deleted.
+
+The cookie works as your Google sign-in for YouTube. It is kept **unencrypted** on the card, in
+`.youtube/userdata/auth.json`, and the sign-in page is plain HTTP on your own network. Anyone with the
+card could use it, so a secondary account is safer. Searching videos and streaming never send it.
+
+## If songs don't play
+
+1. **Settings → Last playback problem** has YouTube's reason.
+2. If a song shows but stays silent, turn on **Settings → Compatibility Mode**. Seeking stops working.
+3. If everything stopped at once, YouTube probably changed something. Streams come from YouTube's
+   player API for clients that need no JavaScript (visionOS, Quest, iPhone), as yt-dlp's do. Newer
+   client details from yt-dlp's `_base.py` can go in `.youtube/players.json`, with no new build:
+
+   ```json
+   [{"clientName":"VISIONOS","clientVersion":"1.02","clientId":101,"userAgent":"…","extra":{"deviceMake":"Apple"}}]
+   ```
+
+The log is `/tmp/q2-youtube.log` on the Q2. Crashes are kept in `.youtube/userdata/log.txt`.
+
+This uses YouTube's unofficial API. Playing or saving audio outside YouTube's own apps is against its
+terms of service.
 
 ## Build
 
-On Linux or WSL, install `make clang lld zip` and prepare the Q2 Pod
-glibc 2.28 sysroot used to build the
-[Videos card app](https://github.com/DiamondBond/q2-videos#building).
-Run `make SYSROOT=/path/to/q2/sysroot`, or just `make` if your sysroot is
-at `~/.cache/q2/sysroot`. The Makefile targets the Q2's MIPS little-endian
-NaN2008 ABI and produces `dist/youtube.zip`. `make check` needs a host C
-compiler and Node.js.
+```sh
+go test ./...
+sh packaging/build.sh    # dist/q2-youtube-vX.Y.Z.zip
+```
 
-## Install and use
+It needs Go 1.22 or later and python3, and no other dependency. To release, set `version` in
+`cmd/q2-youtube/main.go`, then push a tag of the same number (`v2.0.0`).
 
-1. Install the [Videos card app](https://github.com/DiamondBond/q2-videos)
-   through Q2 Pod's App Store. It requires Q2 Pod 1.9.0 or later.
-2. Unzip `dist/youtube.zip` at the microSD root, creating the hidden
-   `.youtube` directory.
-3. On a computer on the same Wi-Fi, install Node.js 22+, FFmpeg and
-   [yt-dlp](https://github.com/yt-dlp/yt-dlp#installation), including any
-   JavaScript runtime needed by your yt-dlp installation. Keep both
-   `yt-dlp` and `ffmpeg` on PATH, or set the `YT_DLP` and `FFMPEG`
-   environment variables to their executable paths.
-4. Set `Q2_YOUTUBE_HOST` to the computer's LAN IPv4 address and run
-   `node companion.mjs` from this source folder. In PowerShell, for example,
-   run `$env:Q2_YOUTUBE_HOST = '192.168.1.100'` first, using your actual address.
-   Allow inbound TCP 8765 on the private network if your firewall prompts.
-5. Save the printed URL as `.youtube/companion-url` on the card. Keep the
-   companion running. Update the URL if you restart it since it generates a
-   new token each time. The LAN connection uses plain HTTP.
-6. On the Q2, open **Streaming → YouTube**, select **Search YouTube**, and
-   type a video title or artist. Select a result to save it to the card.
-7. Once the app says the video is ready, open **Library → Apps → Videos →
-   YouTube** and select the file by ID.
+| Path | What |
+| --- | --- |
+| `internal/yt` | YouTube: search, radio, library, streams |
+| `cmd/q2-youtube/pages.go`, `song.go` | the Q2's pages and menus |
+| `cmd/q2-youtube/relay.go`, `queue.go` | the local relay the player streams from, and its queue |
+| `cmd/q2-youtube/download.go`, `art.go`, `store.go` | downloads, thumbnails, favorites and history |
+| `packaging` | launcher, manifest, icons, build |
 
-When upgrading, rebuild and reinstall the card app and restart the matching
-desktop companion. Copy its new URL to `.youtube/companion-url`. If search or
-transfer fails, check the companion terminal for the yt-dlp or FFmpeg error.
+## Credits
 
-This version saves one public, non-live video at a time, up to 20 minutes.
-It uses the Q2's `wget` and the Videos app for local playback. Google login,
-YouTube Music library browsing, and live streaming are outside this version.
-The companion terminal prints details if a video can't be fetched.
+Built on [q2-ytmusic](https://github.com/jgalvez21/q2-ytmusic) by jgalvez21 (MIT), which worked out
+on-device streaming, and through it on q2-subsonic and q2-filebrowser (MIT). See [NOTICE](NOTICE).
+This app is GPL-3.0.

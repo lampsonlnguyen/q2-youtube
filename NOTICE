@@ -1,0 +1,16 @@
+YouTube for Q2 Pod
+
+This app is GPL-3.0 (LICENSE). It is built on q2-ytmusic
+(https://github.com/jgalvez21/q2-ytmusic, Copyright (c) 2026 the q2-ytmusic authors), MIT License
+(licenses/MIT-q2-ytmusic.txt): its on-device design, internal/yt, the relay, the queue, downloads
+and sign-in come from there, changed here.
+
+Through q2-ytmusic, internal/q2spot, internal/q2, internal/qr, internal/tlsroots, the launcher and
+the packaging scripts come from q2-subsonic (https://github.com/andsuor/q2-subsonic, Copyright (c)
+2026 the q2-subsonic authors) and q2-filebrowser (https://github.com/group-a-study/q2-filebrowser,
+Copyright (c) 2026 the q2-filebrowser authors), MIT License.
+
+internal/tlsroots/cacert.pem is the Mozilla CA certificate bundle as extracted by curl (MPL-2.0).
+
+Not affiliated with YouTube or Google.
+

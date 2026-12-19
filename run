@@ -1,3 +1,0 @@
-#!/bin/sh
-cd /mnt/mmc/.youtube || exit 1
-./q2-youtube </dev/null >/dev/null 2>&1 &

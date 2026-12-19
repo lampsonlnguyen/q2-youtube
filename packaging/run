@@ -1,0 +1,40 @@
+#!/bin/sh
+# Installed as .youtube/run. Q2 Pod starts it from Streaming's YouTube row and waits for it on its UI
+# thread, so it returns at once: the copy to /tmp happens inside the loop. The app and this script
+# run from /tmp, never the card, so USB storage can always take the card. The loop restarts the app
+# after a failure, waiting 5 s and doubling to a minute; an exit of 0 (stopped, or idle) ends it. A
+# failed run's stderr and exit code are kept in /tmp/q2-youtube.crash, which the next start puts in
+# .youtube/userdata/log.txt. Q2 Pod stops it with a TERM to the loop's pid in /tmp/q2-youtube.
+pid=/tmp/q2-youtube
+if [ "$1" != --loop ]; then
+    [ -f $pid ] && kill -0 "$(cat $pid)" 2>/dev/null && exit 0
+    dir=${Q2_APP_DIR:-$(cd "$(dirname "$0")" && pwd)}
+    cp -f "$0" /tmp/q2-youtube.run || exit 1
+    cd /tmp
+    /bin/sh /tmp/q2-youtube.run --loop "$dir" </dev/null >/dev/null 2>&1 &
+    echo $! > $pid
+    exit 0
+fi
+dir=$2
+child=
+clean() {
+    rm -rf /tmp/q2-youtube.art
+    rm -f /tmp/q2-youtube.bin /tmp/q2-youtube.run /tmp/q2-youtube.err $pid # the pid last
+}
+# The app gets 2 s after its TERM: Q2 Pod waits 3 s for the card.
+trap '[ -n "$child" ] && kill -TERM $child 2>/dev/null && { (sleep 2; kill -KILL $child) 2>/dev/null & w=$!; wait $child; kill $w 2>/dev/null; }; clean; exit 0' TERM INT
+cp -f "$dir/q2-youtube" /tmp/q2-youtube.bin && chmod 755 /tmp/q2-youtube.bin || { clean; exit 1; }
+delay=5
+while :; do
+    /tmp/q2-youtube.bin -dir "$dir" 2>/tmp/q2-youtube.err &
+    child=$!
+    wait $child
+    code=$? child=
+    [ $code = 0 ] && break
+    { tail -c 16384 /tmp/q2-youtube.err; echo "exit $code"; } >/tmp/q2-youtube.crash
+    sleep $delay &
+    wait $! # not sleep alone: a TERM interrupts a wait, but waits for a foreground sleep
+    [ $delay -lt 60 ] && delay=$((delay * 2))
+done
+rm -f /tmp/q2-youtube.crash
+clean
