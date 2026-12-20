@@ -2,3 +2,4 @@ name=YouTube
 search=Search YouTube
 favdir=YouTube
 more=npsong Song
+relocatable=1
