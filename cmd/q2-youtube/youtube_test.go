@@ -236,8 +236,8 @@ func TestRelaySlowPlayer(t *testing.T) {
 
 // TestRelaySurvivesTheNetwork: dropped connections, a server error and a refused URL midway.
 func TestRelaySurvivesTheNetwork(t *testing.T) {
-	retryPause = time.Millisecond
-	defer func() { retryPause = time.Second }()
+	retryPause, outageMax = time.Millisecond, 30*time.Millisecond
+	defer func() { retryPause, outageMax = time.Second, 30*time.Second }()
 	r := newRig(t, "urls")
 	var n atomic.Int32
 	fault(t, func(w http.ResponseWriter, _ *http.Request) bool {

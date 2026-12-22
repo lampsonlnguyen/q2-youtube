@@ -33,14 +33,14 @@ import (
 const (
 	firstChunk = 128 << 10 // the first range is small, so a song starts sooner
 	chunk      = 512 << 10 // about 30 s of 128 kbps audio
-	tries      = 4         // for a range the network dropped
 )
 
 // fetchRange reads bytes [pos, end] of id's stream into buf. A refused URL (403, 410) is resolved
-// again once, through st; a dropped connection is tried again after a pause.
+// again once, through st; a dropped connection is tried again, with pauses, for outageMax.
 func (d *daemon) fetchRange(ctx context.Context, st *yt.Stream, id, format string, pos, end int64, buf *bytes.Buffer) error {
 	c, streams := d.yt()
 	refused := false
+	var down time.Time // when the network first failed this range
 	for try := 1; ; try++ {
 		buf.Reset()
 		res, err := c.Fetch(ctx, *st, pos, end)
@@ -73,18 +73,27 @@ func (d *daemon) fetchRange(ctx context.Context, st *yt.Stream, id, format strin
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if try >= tries {
+		if down.IsZero() {
+			down = time.Now()
+		}
+		pause := min(time.Duration(try), 4) * retryPause
+		if time.Since(down)+pause > outageMax {
 			return err
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Duration(try) * retryPause):
+		case <-time.After(pause):
 		}
 	}
 }
 
-var retryPause = time.Second
+var (
+	retryPause = time.Second
+	// A range the network dropped is tried again for this long, the player waiting meanwhile: long
+	// enough for a walk back into the Wi-Fi's range.
+	outageMax = 30 * time.Second
+)
 
 func (d *daemon) startRelay() *http.Server {
 	ln, err := net.Listen("tcp4", relayAddr)
