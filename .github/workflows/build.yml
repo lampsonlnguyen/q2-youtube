@@ -1,10 +1,10 @@
-name: Build
-# Tests and builds every push. A tag vX.Y.Z also publishes the zip, which is what the App Store installs.
+name: Build and release
 on:
   push:
     branches: [main]
     tags: ['v*']
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,8 +12,6 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -28,11 +26,43 @@ jobs:
         with:
           name: q2-youtube
           path: dist/*.zip
-      - name: Release
-        if: startsWith(github.ref, 'refs/tags/v')
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: q2-youtube-release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: q2-youtube
+          path: dist
+      - name: Publish new versions
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
         run: |
-          test -f "dist/q2-youtube-$GITHUB_REF_NAME.zip" || { echo "the tag isn't main.go's version"; exit 1; }
-          pre=; case "$GITHUB_REF_NAME" in *-*) pre=--prerelease;; esac # v2.0.0-beta.1 is a beta
-          gh release create "$GITHUB_REF_NAME" dist/*.zip --title "$GITHUB_REF_NAME" --generate-notes $pre
+          files=(dist/q2-youtube-v*.zip)
+          [[ ${#files[@]} == 1 && -s ${files[0]} ]]
+          tag=${files[0]#dist/q2-youtube-}
+          tag=${tag%.zip}
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "$tag" ]]; then
+            echo "::error::Expected $tag from main.go, got $GITHUB_REF_NAME"
+            exit 1
+          fi
+          if gh release view "$tag" --json url --jq .url; then
+            echo "$tag already published. Skipping."
+            exit 0
+          fi
+          if sha=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha 2>/dev/null) && [[ $sha != "$GITHUB_SHA" ]]; then
+            echo "::error::$tag already points to a different commit"
+            exit 1
+          fi
+          flags=()
+          if [[ $tag == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$tag" "${files[0]}" --target "$GITHUB_SHA" \
+            --title "$tag" --generate-notes "${flags[@]}"
