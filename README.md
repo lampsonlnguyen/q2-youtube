@@ -61,8 +61,17 @@ go test ./...
 sh packaging/build.sh    # dist/q2-youtube-vX.Y.Z.zip
 ```
 
-It needs Go 1.22 or later and python3, and no other dependency. To release, set `version` in
-`cmd/q2-youtube/main.go`, then push a tag of the same number (`v2.0.0`). A tag with a dash (`v2.0.0-beta.1`) is published as a pre-release.
+It needs Go 1.22 or later and python3, and no other dependency.
+
+GitHub Actions checks formatting, runs vet and race tests, and builds the Q2 ZIP on pull requests
+and pushes to `main`. Download test builds from the workflow's artifacts.
+
+To publish, bump `version` in `cmd/q2-youtube/main.go` and push to `main`. After the checks pass,
+Actions creates the matching tag and release with the ZIP attached. Versions with a dash such as
+`2.0.0-beta.1` become prereleases. Existing releases are left untouched.
+
+You can also run **Build and release** manually on `main` or push a matching tag such as `v2.0.0`.
+Pull requests only build and test.
 
 | Path | What |
 | --- | --- |
