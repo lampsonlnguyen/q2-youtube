@@ -34,4 +34,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           test -f "dist/q2-youtube-$GITHUB_REF_NAME.zip" || { echo "the tag isn't main.go's version"; exit 1; }
-          gh release create "$GITHUB_REF_NAME" dist/*.zip --title "$GITHUB_REF_NAME" --generate-notes
+          pre=; case "$GITHUB_REF_NAME" in *-*) pre=--prerelease;; esac # v2.0.0-beta.1 is a beta
+          gh release create "$GITHUB_REF_NAME" dist/*.zip --title "$GITHUB_REF_NAME" --generate-notes $pre

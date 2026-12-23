@@ -6,7 +6,7 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 cd "$ROOT"
-VERSION=$(sed -n 's/^const version = "\([0-9.]*\)"$/\1/p' cmd/q2-youtube/main.go)
+VERSION=$(sed -n 's/^const version = "\([0-9A-Za-z.-]*\)"$/\1/p' cmd/q2-youtube/main.go)
 [ -n "$VERSION" ] || { echo "build.sh: no version in cmd/q2-youtube/main.go" >&2; exit 1; }
 R=dist/.youtube
 rm -rf "$R" dist/q2-youtube-*.zip

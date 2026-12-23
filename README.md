@@ -5,8 +5,8 @@ audio and save it to the card. It runs on the Q2 alone: no computer, and no acco
 
 It opens from **Streaming → YouTube** and needs Q2 Pod 2.0 or later.
 
-> **Status:** 2.0.0 passes its tests against a simulated YouTube and firmware. It hasn't yet been
-> played on a real Q2 against live YouTube.
+> **Status: beta.** 2.0.0-beta.1 passes its tests and stress tests against a simulated YouTube and
+> firmware. It hasn't yet been played on a real Q2 against live YouTube: reports welcome.
 
 ## What it does
 
@@ -23,7 +23,7 @@ Live streams, Shorts and videos that need a sign-in or an age check don't play.
 
 ## Install
 
-Unzip `q2-youtube-v2.0.0.zip` at the root of the microSD card. It makes a hidden `.youtube` folder.
+Unzip `q2-youtube-v2.0.0-beta.1.zip` at the root of the microSD card. It makes a hidden `.youtube` folder.
 It installs over version 1, whose PC companion is no longer used. Videos that version saved stay in
 `Videos/YouTube`.
 
@@ -62,7 +62,7 @@ sh packaging/build.sh    # dist/q2-youtube-vX.Y.Z.zip
 ```
 
 It needs Go 1.22 or later and python3, and no other dependency. To release, set `version` in
-`cmd/q2-youtube/main.go`, then push a tag of the same number (`v2.0.0`).
+`cmd/q2-youtube/main.go`, then push a tag of the same number (`v2.0.0`). A tag with a dash (`v2.0.0-beta.1`) is published as a pre-release.
 
 | Path | What |
 | --- | --- |
