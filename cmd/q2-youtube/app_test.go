@@ -208,6 +208,7 @@ func newRig(t *testing.T, capsWords string) *rig {
 	os.WriteFile(filepath.Join(r.tmp, "q2-addon.caps"), []byte(capsWords+"\n"), 0o644)
 	r.d = newDaemon(r.dir, r.card, r.tmp)
 	r.d.http, r.d.apiBase = srv.Client(), srv.URL
+	r.d.online = func() bool { return true }
 	r.d.rebuildClient()
 	return r
 }

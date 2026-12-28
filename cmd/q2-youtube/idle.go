@@ -19,7 +19,7 @@ func (d *daemon) idle(now time.Time) bool {
 		return false
 	}
 	d.dl.mu.Lock()
-	busy := d.dl.current != nil || len(d.dl.st.Queue) > 0 && !d.dl.st.Paused
+	busy := d.dl.current != nil || len(d.dl.st.Queue) > 0 && !d.dl.st.Paused && d.online()
 	d.dl.mu.Unlock()
 	d.mu.Lock()
 	busy = busy || d.loading

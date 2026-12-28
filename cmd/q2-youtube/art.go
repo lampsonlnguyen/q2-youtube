@@ -89,16 +89,20 @@ func (a *artist) forRows(rows []q2spot.Row, tracks []yt.Track) {
 
 func (a *artist) row(ctx context.Context, key string, t yt.Track) error {
 	path := filepath.Join(a.dir(), key+".jpg")
-	u := "https://i.ytimg.com/vi/" + t.ID + "/default.jpg"
-	if c := yt.CoverURL(t.Thumb, 120); c != t.Thumb {
-		u = c // YouTube Music's own square cover
+	b, err := os.ReadFile(a.d.thumbFile(t.ID))
+	if err == nil {
+		_, err = square(b, 128)
 	}
-	b, err := a.d.get(ctx, u, 1<<20)
 	if err != nil {
-		return err
-	}
-	if b, err = square(b, 128); err != nil {
-		return err
+		if !a.d.online() {
+			return nil // the next look with Wi-Fi fetches it
+		}
+		if b, err = a.d.thumb(ctx, t); err != nil {
+			return err
+		}
+		if a.d.dl.has(t.ID) {
+			a.d.keepThumb(t.ID, b)
+		}
 	}
 	if err := q2.WriteFile(path, b); err != nil {
 		return err
@@ -116,6 +120,19 @@ func (a *artist) row(ctx context.Context, key string, t yt.Track) error {
 		os.Remove(filepath.Join(a.dir(), old+".jpg"))
 	}
 	return nil
+}
+
+// thumb is a song's small square picture, from YouTube.
+func (d *daemon) thumb(ctx context.Context, t yt.Track) ([]byte, error) {
+	u := "https://i.ytimg.com/vi/" + t.ID + "/default.jpg"
+	if c := yt.CoverURL(t.Thumb, 120); c != t.Thumb {
+		u = c // YouTube Music's own square cover
+	}
+	b, err := d.get(ctx, u, 1<<20)
+	if err != nil {
+		return nil, err
+	}
+	return square(b, 128)
 }
 
 // cover is a song's large picture, for Now Playing and downloads.

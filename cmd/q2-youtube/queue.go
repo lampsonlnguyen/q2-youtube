@@ -125,7 +125,11 @@ func (q *queuer) writeChunk(lo, from int) error {
 	hi := lo
 	for ; hi < len(q.all) && hi-lo < urlsSongs; hi++ {
 		t := q.all[hi]
-		line := fmt.Sprintf("http://%s/s/%s.%s\t%s\t%s\t%s\thttp://%s/c/%s\t%d", relayAddr, t.ID, ext,
+		src := q.d.dl.path(t.ID) // a downloaded song plays from the card
+		if src == "" {
+			src = fmt.Sprintf("http://%s/s/%s.%s", relayAddr, t.ID, ext)
+		}
+		line := fmt.Sprintf("%s\t%s\t%s\t%s\thttp://%s/c/%s\t%d", src,
 			field(t.Title, 120), field(t.Artist, 80), field(t.Album, 80), relayAddr, t.ID, t.Seconds)
 		if c.Fav {
 			fav := "0"
@@ -171,6 +175,9 @@ func (q *queuer) prefetch() {
 		return
 	}
 	q.fetched = id
+	if q.d.dl.path(id) != "" || !q.d.online() {
+		return
+	}
 	s := q.d.settings()
 	format := "m4a"
 	if s.Format == "opus" && !s.Compat {

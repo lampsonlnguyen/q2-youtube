@@ -80,6 +80,10 @@ func (d *daemon) handle(req q2spot.Request) (r q2spot.Reply) {
 		return d.dl.page(d.caps())
 	case "dlpause", "dlresume", "dlretry", "dlclear", "dlcancel":
 		return d.dl.op(req.Op)
+	case "saved":
+		return d.trackPage("dl", req.Arg(0))
+	case "savedpl":
+		return d.trackPage("dp:"+req.Arg(0), req.Arg(1))
 	case "favs":
 		return d.trackPage("fav", req.Arg(0))
 	case "recent":
@@ -123,6 +127,13 @@ func (d *daemon) menu() q2spot.Reply {
 	rows := []q2spot.Row{searchRow}
 	if n := len(d.store.searches()); n > 0 {
 		rows = append(rows, list("searches", "Recent Searches", d.store.searches()[0], ""))
+	}
+	if n := d.dl.count(); n > 0 {
+		sub := plural(n, "song")
+		if !d.online() {
+			sub = "No Wi-Fi: these still play"
+		}
+		rows = append(rows, list("saved", "Downloaded Songs", sub, ""))
 	}
 	msg, favs := "", d.store.favs()
 	if d.signedIn() {
@@ -195,6 +206,9 @@ func (d *daemon) search(req q2spot.Request) q2spot.Reply {
 	if req.Arg(1) == "" {
 		d.store.searched(q)
 	}
+	if !d.waitOnline() {
+		return d.trackPage("ds:"+q, req.Arg(1))
+	}
 	if songs {
 		return d.trackPage("s:"+q, req.Arg(1))
 	}
@@ -215,7 +229,7 @@ func isSearch(key string) bool { return strings.HasPrefix(key, "v:") || strings.
 func (d *daemon) cardSignIn() {
 	p := filepath.Join(d.dir, "cookies.txt")
 	b, err := os.ReadFile(p)
-	if err != nil {
+	if err != nil || !d.online() { // it stays there until YouTube can be asked
 		return
 	}
 	cookie, err := yt.NormalizeCookie(string(b))
@@ -258,6 +272,10 @@ func (d *daemon) tracks(key string) (string, []yt.Track, error) {
 	case "hist":
 		return "Recently Played", d.store.history(), nil
 	}
+	if isSaved(key) {
+		title, t := d.savedList(key)
+		return title, t, nil
+	}
 	lib := d.library()
 	switch key {
 	case "lib":
@@ -274,6 +292,9 @@ func (d *daemon) tracks(key string) (string, []yt.Track, error) {
 	}
 	c := d.client
 	d.mu.Unlock()
+	if !d.waitOnline() {
+		return "", nil, errOffline
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 14*time.Second)
 	defer cancel()
 	var title string
@@ -333,6 +354,9 @@ func (d *daemon) playlists() ([]yt.Track, error) {
 	d.mu.Unlock()
 	if ok && time.Since(l.at) < listTTL {
 		return l.tracks, nil
+	}
+	if !d.waitOnline() {
+		return nil, errOffline
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 14*time.Second)
 	defer cancel()
@@ -406,6 +430,8 @@ func (d *daemon) trackPage(key, cursor string) q2spot.Reply {
 			other = list("svideos", "Videos", "The same search on all of YouTube", key[2:])
 		}
 		lead = []q2spot.Row{searchRow, other}
+	} else if strings.HasPrefix(key, "ds:") {
+		lead = []q2spot.Row{searchRow, info("No Wi-Fi", "Found in your downloaded songs")}
 	}
 	if len(tracks) == 0 {
 		d.mu.Lock()
@@ -414,7 +440,7 @@ func (d *daemon) trackPage(key, cursor string) q2spot.Reply {
 		switch {
 		case loading && (key == "lib" || key == "liked"):
 			return q2spot.Reply{Message: "refresh", Rows: []q2spot.Row{info("Loading your library…", "")}}
-		case isSearch(key):
+		case isSearch(key) || strings.HasPrefix(key, "ds:"):
 			return q2spot.Reply{Rows: append(lead, info("Nothing found", ""))}
 		case key == "fav":
 			return q2spot.Reply{Rows: []q2spot.Row{info("No favorites yet", "Tap the heart on Now Playing")}}
@@ -428,12 +454,16 @@ func (d *daemon) trackPage(key, cursor string) q2spot.Reply {
 	}
 	rows := make([]q2spot.Row, len(tracks))
 	for i, t := range tracks {
-		rows[i] = q2spot.Row{Kind: "action", URI: "play", Title: t.Title, Subtitle: subtitle(t),
+		sub := subtitle(t)
+		if !isSaved(key) && d.dl.has(t.ID) {
+			sub = "Downloaded · " + sub
+		}
+		rows[i] = q2spot.Row{Kind: "action", URI: "play", Title: t.Title, Subtitle: sub,
 			Context: key + " " + strconv.Itoa(i) + ":" + t.ID, Position: hold}
 	}
-	if !isSearch(key) {
+	if !isSearch(key) && !strings.HasPrefix(key, "ds:") {
 		lead = []q2spot.Row{act("shuffle", "Shuffle", plural(len(tracks), "song"), key+" 0")}
-		if key != "hist" {
+		if key != "hist" && !isSaved(key) {
 			lead = append(lead, act("dlall", "Download All", "To the card, for playing offline", key+" 0"))
 		}
 	}
@@ -530,6 +560,9 @@ func (d *daemon) pick(arg string) (key, title string, tracks []yt.Track, i int, 
 	}
 	title, tracks, err := d.tracks(key)
 	if err != nil {
+		if t, ok := d.dl.savedTrack(id); ok && d.dl.has(id) {
+			return key, title, []yt.Track{t}, 0, nil // its list needs the network, the song doesn't
+		}
 		return "", "", nil, 0, no(q2spot.Error, errText(err))
 	}
 	if id != "" && (i >= len(tracks) || tracks[i].ID != id) {
@@ -556,7 +589,17 @@ func (d *daemon) play(shuffle bool, arg string) q2spot.Reply {
 	if fail != nil {
 		return *fail
 	}
-	if !shuffle && isSearch(key) && !d.settings().NoAutoplay {
+	if !d.online() && (shuffle || !d.dl.has(tracks[i].ID)) {
+		d.waitOnline()
+	}
+	if !d.online() {
+		if !shuffle && !d.dl.has(tracks[i].ID) {
+			return q2spot.Fail(q2spot.Offline, offlineText)
+		}
+		if tracks, i = d.onlySaved(tracks, i); len(tracks) == 0 {
+			return q2spot.Fail(q2spot.Offline, "No Wi-Fi, and none of these are downloaded")
+		}
+	} else if !shuffle && isSearch(key) && !d.settings().NoAutoplay {
 		// the next results are mostly the same song again: music like it follows instead
 		return d.startRadio(tracks[i], tracks[i+1:])
 	}
@@ -582,12 +625,18 @@ func (d *daemon) startRadio(t yt.Track, instead []yt.Track) q2spot.Reply {
 	if !d.caps().URLs {
 		return q2spot.Fail(q2spot.Unsupported, "Needs Q2 Pod 1.7.3 or later")
 	}
+	if !d.waitOnline() {
+		return q2spot.Fail(q2spot.Offline, "Start Radio needs Wi-Fi")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	c, streams := d.yt()
 	go func() { // its stream meanwhile, so the wait for the radio costs nothing
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
+		if d.dl.has(t.ID) {
+			return
+		}
 		s := d.settings()
 		if s.Compat {
 			s.Format = "m4a"
@@ -618,6 +667,9 @@ func (d *daemon) download(all bool, arg string) q2spot.Reply {
 		n := d.dl.add([]yt.Track{tracks[i]}, "")
 		if n == 0 {
 			return q2spot.Reply{Message: "Already on the card"}
+		}
+		if !d.online() {
+			return q2spot.Reply{Message: "Downloads once there is Wi-Fi"}
 		}
 		return q2spot.Reply{Message: "Downloading " + q2spot.Cut(tracks[i].Title, 90)}
 	}
@@ -720,6 +772,9 @@ func (d *daemon) settingsOp(op string) q2spot.Reply {
 	case "reload":
 		if !d.signedIn() {
 			return q2spot.Fail(q2spot.Login, "Sign in first")
+		}
+		if !d.waitOnline() {
+			return q2spot.Fail(q2spot.Offline, "Needs Wi-Fi")
 		}
 		d.reloadLibrary()
 		return q2spot.Reply{Message: "Refreshing your library"}

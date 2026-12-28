@@ -101,7 +101,8 @@ type cachedList struct {
 type daemon struct {
 	dir, card, tmp string
 	http           *http.Client
-	apiBase        string // a fake YouTube, for the tests
+	apiBase        string      // a fake YouTube, for the tests
+	online         func() bool // the Q2 has a Wi-Fi link (offline.go)
 
 	mu        sync.Mutex
 	set       settings
@@ -137,7 +138,8 @@ func newDaemon(dir, card, tmp string) *daemon {
 	tlsroots.SetDateURL("https://www.youtube.com/")
 	d := &daemon{dir: dir, card: card, tmp: tmp, http: tlsroots.Client(30 * time.Second),
 		lists: map[string]*cachedList{}, stateKV: map[string]map[string]string{},
-		state: &q2.State{Path: filepath.Join(tmp, "q2-"+appID+".state")}, stop: make(chan struct{})}
+		state: &q2.State{Path: filepath.Join(tmp, "q2-"+appID+".state")}, stop: make(chan struct{}),
+		online: func() bool { return q2.LocalIP() != "" }}
 	os.MkdirAll(d.path(""), 0o755)
 	d.set = settings{Format: "m4a"}
 	readJSON(d.path("settings.json"), &d.set)
@@ -260,7 +262,7 @@ func (d *daemon) library() libCache {
 	d.mu.Lock()
 	lib, loading, stale := d.lib, d.loading, time.Since(d.lib.At) > libMaxAge
 	d.mu.Unlock()
-	if !loading && stale && d.signedIn() {
+	if !loading && stale && d.signedIn() && d.online() {
 		d.reloadLibrary()
 	}
 	return lib
@@ -384,6 +386,8 @@ func (d *daemon) setLiked(id string, on bool) {
 func errText(err error) string {
 	var ae *yt.APIError
 	switch {
+	case errors.Is(err, errOffline):
+		return offlineText
 	case errors.Is(err, yt.ErrSignedOut):
 		return "YouTube refused the sign-in: sign in again"
 	case errors.Is(err, context.DeadlineExceeded):

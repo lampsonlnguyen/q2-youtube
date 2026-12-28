@@ -17,6 +17,9 @@ import (
 // app takes the file by renaming it and puts each song in Favorites, or likes it on the account.
 
 func (d *daemon) takeFavs() {
+	if d.signedIn() && !d.online() {
+		return // the account takes them once there is Wi-Fi
+	}
 	logf := filepath.Join(d.dir, "fav.log")
 	aside := logf + ".taking"
 	if _, err := os.Stat(aside); err != nil {

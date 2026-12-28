@@ -28,6 +28,8 @@ import (
 
 const musicFolder = "YouTube"
 
+var offlineLook = 10 * time.Second // how often the waiting queue looks for Wi-Fi
+
 type job struct {
 	yt.Track
 	Playlist string `json:"pl,omitempty"` // the playlist it came with, for its .m3u
@@ -39,6 +41,7 @@ type job struct {
 type saved struct {
 	yt.Track
 	Path string `json:"path"`
+	At   int64  `json:"at,omitempty"` // when it was saved, Unix seconds
 }
 
 type dlState struct {
@@ -136,9 +139,10 @@ func exists(p string) bool { _, err := os.Stat(p); return err == nil }
 // run downloads the queue, one song at a time, until stop.
 func (dl *downloader) run(stop <-chan struct{}) {
 	for {
+		online := dl.d.online() // without Wi-Fi the queue waits, holding nothing awake
 		dl.mu.Lock()
 		var j *job
-		if !dl.st.Paused && len(dl.st.Queue) > 0 {
+		if online && !dl.st.Paused && len(dl.st.Queue) > 0 {
 			j = &dl.st.Queue[0]
 			cp := *j
 			dl.current, dl.got, dl.size = &cp, 0, 0
@@ -146,11 +150,15 @@ func (dl *downloader) run(stop <-chan struct{}) {
 		dl.mu.Unlock()
 		if j == nil {
 			dl.idle()
+			look := time.Minute
+			if !online {
+				look = offlineLook
+			}
 			select {
 			case <-stop:
 				return
 			case <-dl.wake:
-			case <-time.After(time.Minute):
+			case <-time.After(look):
 			}
 			continue
 		}
@@ -171,7 +179,7 @@ func (dl *downloader) run(stop <-chan struct{}) {
 		}
 		switch {
 		case err == nil:
-			dl.done[cur.ID] = saved{Track: plain(cur.Track), Path: path}
+			dl.done[cur.ID] = saved{Track: plain(cur.Track), Path: path, At: time.Now().Unix()}
 			writeJSON(dl.d.path("done.json"), dl.done, 0o644)
 			dl.sinceScan++
 		case errors.Is(err, context.Canceled):
@@ -179,6 +187,8 @@ func (dl *downloader) run(stop <-chan struct{}) {
 			if dl.st.Paused && !gone {
 				dl.st.Queue = append([]job{cur}, dl.st.Queue...)
 			}
+		case !dl.d.online(): // it waits for the Wi-Fi, and that is no failure of its own
+			dl.st.Queue = append([]job{cur}, dl.st.Queue...)
 		case retryable(err) && cur.Tries < 5:
 			// the Wi-Fi went: the song waits its turn again rather than the whole queue failing
 			cur.Tries++
@@ -279,6 +289,9 @@ func (dl *downloader) fetch(ctx context.Context, j job) (string, error) {
 	defer os.Remove(cover)
 	if b, err := dl.d.art.cover(ctx, j.ID, j.Thumb); err != nil || os.WriteFile(cover, b, 0o644) != nil {
 		cover = ""
+	}
+	if b, err := dl.d.thumb(ctx, j.Track); err == nil {
+		dl.d.keepThumb(j.ID, b)
 	}
 	dst := dl.target(j.Track)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -458,6 +471,8 @@ func (dl *downloader) summary() string {
 	switch {
 	case n > 0 && dl.st.Paused:
 		return fmt.Sprintf("Paused · %d to go", n)
+	case n > 0 && !dl.d.online():
+		return fmt.Sprintf("Waiting for Wi-Fi · %d to go", n)
 	case n > 0:
 		return fmt.Sprintf("%d to go", n)
 	case len(dl.st.Failed) > 0:
@@ -485,7 +500,14 @@ func (dl *downloader) page(c caps) q2spot.Reply {
 			rows = append(rows, info(cur.Title, right))
 		}
 	} else if len(dl.st.Queue) > 0 {
-		rows = append(rows, info(fmt.Sprintf("%d to go", len(dl.st.Queue)), "Paused"))
+		why := "Paused"
+		if !dl.st.Paused {
+			why = "Starting…"
+			if !dl.d.online() {
+				why = "Waiting for Wi-Fi"
+			}
+		}
+		rows = append(rows, info(fmt.Sprintf("%d to go", len(dl.st.Queue)), why))
 	}
 	if len(dl.st.Queue) > 0 {
 		if dl.st.Paused {
@@ -499,7 +521,12 @@ func (dl *downloader) page(c caps) q2spot.Reply {
 		rows = append(rows, act("dlretry", "Retry Failed", plural(n, "song")+": "+dl.st.Failed[n-1].Err, ""),
 			act("dlclear", "Clear Failed", "", ""))
 	}
-	rows = append(rows, info(plural(len(dl.done), "song")+" on the card", "In Library and Folders → "+musicFolder))
+	if n := len(dl.done); n > 0 {
+		rows = append(rows, list("saved", "Downloaded Songs", plural(n, "song")+" · also in your Library", ""))
+		rows = append(rows, dl.playlistRows()...)
+	} else {
+		rows = append(rows, info("Nothing downloaded yet", "Downloaded songs play without Wi-Fi"))
+	}
 	msg := ""
 	if len(dl.st.Queue) > 0 {
 		msg = "refresh"
