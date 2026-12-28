@@ -19,7 +19,7 @@ import (
 	"q2-youtube/internal/q2spot"
 )
 
-const version = "2.0.0-beta.2"
+const version = "2.0.0"
 
 func main() {
 	dir := flag.String("dir", "/mnt/mmc/.youtube", "the app's folder on the card")
