@@ -79,11 +79,15 @@ type queuer struct {
 	from    int // the song pressed, for the song menu without .now
 	thumbs  map[string]string
 	ended   time.Time // when the chunk's last song was seen to stop
-	fetched string    // the song whose stream was last fetched ahead
 	radio   bool      // when the queue nears its end, more music like it joins
 	adding  bool      // that music is being fetched
 	addAt   time.Time // not before this, after a failure
 	heard   string    // the song last put in Recently Played
+
+	at     int                  // the song the player asked for last, in all
+	next   []yt.Track           // the next round, once its first songs are being made ready
+	failed map[string]time.Time // songs that couldn't be made ready, not tried again at once
+	moved  chan struct{}        // told when at changes (getReady)
 }
 
 func (q *queuer) urlsFile() string { return filepath.Join(q.d.tmp, "q2-"+appID+".urls") }
@@ -95,7 +99,7 @@ func (q *queuer) nowFile() string  { return filepath.Join(q.d.tmp, "q2-"+appID+"
 func (q *queuer) start(tracks []yt.Track, from int, repeat, radio bool) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.all, q.repeat, q.radio, q.adding, q.rounds, q.from = slices.Clip(tracks), repeat, radio, false, 1, from
+	q.all, q.repeat, q.radio, q.adding, q.rounds, q.from, q.next = slices.Clip(tracks), repeat, radio, false, 1, from, nil
 	q.thumbs = make(map[string]string, len(tracks))
 	for _, t := range tracks {
 		if t.Thumb != "" {
@@ -153,7 +157,8 @@ func (q *queuer) writeChunk(lo, from int) error {
 		return err
 	}
 	q.seq = strconv.FormatInt(time.Now().UnixNano(), 10)
-	q.lo, q.hi = lo, hi
+	q.lo, q.hi, q.at = lo, hi, from
+	tell(q.moved) // the song it starts at is made ready before the firmware asks for it
 	q.chunked = (hi < len(q.all) || q.repeat || q.radio) && c.Now
 	q.ended = time.Time{}
 	q.saveThumbs()
@@ -164,33 +169,88 @@ func (q *queuer) writeChunk(lo, from int) error {
 	return nil
 }
 
-// prefetch resolves the song after the one playing, once per song. Called with q.mu held.
-func (q *queuer) prefetch() {
-	i, _, _, _, ok := q.now()
-	if i++; !ok || i >= len(q.all) {
-		return
-	}
-	id := q.all[i].ID
-	if id == q.fetched {
-		return
-	}
-	q.fetched = id
-	if q.d.dl.path(id) != "" || !q.d.online() {
-		return
-	}
-	s := q.d.settings()
-	format := "m4a"
-	if s.Format == "opus" && !s.Compat {
-		format = "opus"
-	}
-	_, streams := q.d.yt()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if _, err := streams.Get(ctx, id, format); err != nil {
-			log.Printf("prefetch %s: %v", id, err)
+// asked notes that the player wants a song of the queue: the ones after it are to be made ready.
+func (q *queuer) asked(id string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i := range q.all[q.lo:q.hi] { // from the last one on, then those before it
+		k := q.lo + (q.at-q.lo+i)%(q.hi-q.lo)
+		if q.all[k].ID == id {
+			q.at = k
+			break
 		}
-	}()
+	}
+	tell(q.moved)
+}
+
+// upcoming is the song at i of the queue, going on into the next round of a shuffle.
+func (q *queuer) upcoming(i int) (yt.Track, bool) {
+	if i < 0 {
+		return yt.Track{}, false
+	}
+	if i < len(q.all) {
+		return q.all[i], true
+	}
+	if !q.repeat || len(q.all) == 0 {
+		return yt.Track{}, false
+	}
+	if q.next == nil {
+		q.next = shuffled(q.all)
+		if n := len(q.next); n > 1 && q.next[0].ID == q.all[n-1].ID { // never the same song twice in a row
+			j := 1 + int(randN(uint64(n-1)))
+			q.next[0], q.next[j] = q.next[j], q.next[0]
+		}
+	}
+	if i -= len(q.all); i < len(q.next) {
+		return q.next[i], true
+	}
+	return yt.Track{}, false
+}
+
+// nextToReady is the first song from the one playing on that isn't ready or, once all are, the very
+// next one (begun) while more of it is wanted. It drops the ready ones the player has left behind,
+// all but the last (Previous).
+func (q *queuer) nextToReady() (id, format string, begun, ok bool) {
+	format = q.d.settings().stream()
+	q.mu.Lock()
+	var ids []string
+	after, _ := q.upcoming(q.at + 1)
+	near := map[string]bool{}
+	for i := q.at - 1; i <= q.at+readyAhead; i++ {
+		t, ok := q.upcoming(i)
+		if !ok {
+			continue
+		}
+		near[t.ID] = true
+		if i >= q.at && time.Since(q.failed[t.ID]) > time.Minute && q.d.dl.path(t.ID) == "" { // a downloaded one plays from the card
+			ids = append(ids, t.ID)
+		}
+	}
+	q.mu.Unlock()
+	q.d.heads.keep(near)
+	if !q.d.online() {
+		return "", "", false, false
+	}
+	for _, id := range ids {
+		if _, ready := q.d.heads.good(id, format); !ready {
+			return id, format, false, true
+		}
+	}
+	if slices.Contains(ids, after.ID) {
+		if h, ok := q.d.heads.good(after.ID, format); ok && int64(len(h.data)) < min(nextRange, h.size) {
+			return after.ID, format, true, true
+		}
+	}
+	return "", "", false, false
+}
+
+func (q *queuer) notReady(id string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.failed == nil || len(q.failed) > 100 {
+		q.failed = map[string]time.Time{}
+	}
+	q.failed[id] = time.Now()
 }
 
 // thumbs of the queue playing, in /tmp so the relay finds the covers after a restart (wake).
@@ -247,6 +307,7 @@ func (q *queuer) now() (i int, state string, sec, length int, ok bool) {
 func (q *queuer) tick() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.d.checkPace(q.nowFile(), q.seq, time.Now())
 	i, state, sec, length, ok := q.now()
 	if !ok {
 		return
@@ -256,7 +317,10 @@ func (q *queuer) tick() {
 			q.heard = t.ID
 			go q.d.store.played(t)
 		}
-		q.prefetch()
+		if i != q.at && q.d.dl.path(q.all[i].ID) != "" { // from the card: the relay isn't asked for it
+			q.at = i
+			tell(q.moved)
+		}
 	}
 	if !q.chunked {
 		return
@@ -287,13 +351,9 @@ func (q *queuer) tick() {
 			q.chunked = false
 			return
 		}
-		// the round is over: shuffle again
-		lastID := q.all[len(q.all)-1].ID
-		q.all = shuffled(q.all)
-		if len(q.all) > 1 && q.all[0].ID == lastID { // never the same song twice in a row
-			j := 1 + int(randN(uint64(len(q.all)-1)))
-			q.all[0], q.all[j] = q.all[j], q.all[0]
-		}
+		// the round is over: shuffle again, unless its first songs are ready already
+		q.upcoming(len(q.all))
+		q.all, q.next = q.next, nil
 		q.rounds++
 		log.Printf("queue: round %d", q.rounds)
 		q.hi = 0

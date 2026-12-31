@@ -64,7 +64,9 @@ type Client struct {
 	MusicBase, YTBase string
 
 	mu      sync.Mutex
-	visitor string // X-Goog-Visitor-Id, learned from any answer
+	visitor string // X-Goog-Visitor-Id, learned from any signed-in answer
+	// the one of the players asked without the sign-in: the account's must not stand in for it
+	anonVisitor string
 }
 
 // New is a client signed in with cookie (a Cookie header, "" for none).
@@ -129,6 +131,75 @@ func (c *Client) authorization(origin string) string {
 
 func (c *Client) visitorID() string { c.mu.Lock(); defer c.mu.Unlock(); return c.visitor }
 
+// isBotCheck is YouTube asking to "sign in to confirm you're not a bot". It asks nearly every player
+// request without a visitor id, and now and then one with (seen December 2026).
+func isBotCheck(resp map[string]any) bool {
+	return str(resp, "playabilityStatus", "status") == "LOGIN_REQUIRED" &&
+		strings.Contains(str(resp, "playabilityStatus", "reason"), "not a bot")
+}
+
+// visitorFor is the visitor id for a player request, asked of YouTube when there is none yet or
+// fresh wants another; "" when it can't be had.
+func (c *Client) visitorFor(ctx context.Context, signedIn, fresh bool) string {
+	c.mu.Lock()
+	v := c.anonVisitor
+	if signedIn {
+		v = c.visitor
+	}
+	c.mu.Unlock()
+	if v != "" && !fresh {
+		return v
+	}
+	asker := c
+	if !signedIn {
+		asker = c.anonymous()
+	}
+	resp, err := asker.music(ctx, "visitor_id", map[string]any{}, "")
+	if err != nil {
+		return v
+	}
+	if n := str(resp, "responseContext", "visitorData"); n != "" {
+		v = n
+		if !signedIn { // a signed-in answer's is learned by music
+			c.mu.Lock()
+			c.anonVisitor = v
+			c.mu.Unlock()
+		}
+	}
+	return v
+}
+
+// askPlayer sends a player request, again when YouTube takes it for a bot's: once as it was, then
+// with a new visitor id.
+func (c *Client) askPlayer(ctx context.Context, h http.Header, body any, signedIn bool) (map[string]any, error) {
+	for try := 0; ; try++ {
+		if v := c.visitorFor(ctx, signedIn, try == 2); v != "" {
+			h.Set("X-Goog-Visitor-Id", v)
+		}
+		resp, err := c.postPlayer(ctx, h, body)
+		if err != nil || !isBotCheck(resp) || try == 2 {
+			return resp, err
+		}
+	}
+}
+
+// playerWait is how long a player request's first try may take. A connection kept from the song before
+// may have died unnoticed (Wi-Fi asleep), and would only be given up after 30 s.
+var playerWait = 4 * time.Second
+
+func (c *Client) postPlayer(ctx context.Context, h http.Header, body any) (map[string]any, error) {
+	u := c.YTBase + "/youtubei/v1/player?prettyPrint=false"
+	first, cancel := context.WithTimeout(ctx, playerWait)
+	resp, err := c.postJSON(first, u, h, body, "player")
+	late := first.Err() != nil
+	cancel()
+	if err == nil || !late || ctx.Err() != nil {
+		return resp, err
+	}
+	c.HTTP.CloseIdleConnections()
+	return c.postJSON(ctx, u, h, body, "player")
+}
+
 func (c *Client) learnVisitor(resp map[string]any) {
 	if v := str(resp, "responseContext", "visitorData"); v != "" {
 		c.mu.Lock()
@@ -157,6 +228,11 @@ func (c *Client) musicContext() map[string]any {
 // music posts body to music.youtube.com's InnerTube endpoint ep, signed in when the client is.
 // query is added to the URL ("ctoken=…&continuation=…&type=next" for an old-style next page).
 func (c *Client) music(ctx context.Context, ep string, body map[string]any, query string) (map[string]any, error) {
+	return c.ask(ctx, ep, body, query, decodeWhole)
+}
+
+// ask is music with the answer read by decode.
+func (c *Client) ask(ctx context.Context, ep string, body map[string]any, query string, decode decoder) (map[string]any, error) {
 	body["context"] = c.musicContext()
 	u := c.MusicBase + "/youtubei/v1/" + ep + "?prettyPrint=false"
 	if query != "" {
@@ -180,7 +256,7 @@ func (c *Client) music(ctx context.Context, ep string, body map[string]any, quer
 			h.Set("X-Goog-PageId", c.pageID)
 		}
 	}
-	resp, err := c.postJSON(ctx, u, h, body, ep)
+	resp, err := c.postDecoded(ctx, u, h, body, ep, decode)
 	if err != nil {
 		var ae *APIError
 		if c.SignedIn() && errors.As(err, &ae) && (ae.HTTP == 401 || ae.HTTP == 403) {
@@ -193,6 +269,22 @@ func (c *Client) music(ctx context.Context, ep string, body map[string]any, quer
 }
 
 func (c *Client) postJSON(ctx context.Context, u string, h http.Header, body any, ep string) (map[string]any, error) {
+	return c.postDecoded(ctx, u, h, body, ep, decodeWhole)
+}
+
+type decoder func(io.Reader) (map[string]any, error)
+
+func decodeWhole(r io.Reader) (map[string]any, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	err = json.Unmarshal(data, &out)
+	return out, err
+}
+
+func (c *Client) postDecoded(ctx context.Context, u string, h http.Header, body any, ep string, decode decoder) (map[string]any, error) {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -208,12 +300,7 @@ func (c *Client) postJSON(ctx context.Context, u string, h http.Header, body any
 		return nil, err
 	}
 	defer res.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(res.Body, maxBody))
-	if err != nil {
-		return nil, err
-	}
-	var out map[string]any
-	jerr := json.Unmarshal(data, &out)
+	out, jerr := decode(io.LimitReader(res.Body, maxBody))
 	if res.StatusCode != 200 {
 		return nil, &APIError{Endpoint: ep, HTTP: res.StatusCode, Msg: str(out, "error", "message")}
 	}

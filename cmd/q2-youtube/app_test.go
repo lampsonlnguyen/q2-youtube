@@ -35,12 +35,35 @@ func ytTrack(n int) map[string]any {
 		}
 		return map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{r}}}}
 	}
+	var menu []any // as large as YouTube's own, for mem_test.go
+	if os.Getenv("Q2MEM") != "" {
+		for i := range 10 {
+			menu = append(menu, map[string]any{"menuNavigationItemRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "Start radio"}}},
+				"icon": map[string]any{"iconType": "MIX"}, "trackingParams": strings.Repeat("CIYBEMn0AhgA", 12) + strconv.Itoa(n*i)}})
+		}
+	}
 	return map[string]any{"musicResponsiveListItemRenderer": map[string]any{
+		"menu":             menu,
 		"playlistItemData": map[string]any{"videoId": vid(n)},
 		"flexColumns": []any{col(fmt.Sprintf("Song number %d with a fairly long title for size", n), ""),
 			col(fmt.Sprintf("Artist %d", n%40), "MUSIC_PAGE_TYPE_ARTIST"), col(fmt.Sprintf("Album %d", n%90), "MUSIC_PAGE_TYPE_ALBUM")},
 		"fixedColumns": []any{map[string]any{"musicResponsiveListItemFixedColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "3:20"}}}}}},
 	}}
+}
+
+func ytTwoRow(title, id, params string) map[string]any {
+	return map[string]any{"musicTwoRowItemRenderer": map[string]any{"title": map[string]any{"runs": []any{map[string]any{"text": title}}},
+		"navigationEndpoint": map[string]any{"browseEndpoint": map[string]any{"browseId": id, "params": params}}}}
+}
+
+// ytShelf is a titled shelf; with chartsMore its More button opens the charts.
+func ytShelf(title, chartsMore string, items ...any) map[string]any {
+	h := map[string]any{"title": map[string]any{"runs": []any{map[string]any{"text": title}}}}
+	if chartsMore != "" {
+		h["moreContentButton"] = map[string]any{"buttonRenderer": map[string]any{"navigationEndpoint": map[string]any{
+			"browseEndpoint": map[string]any{"browseId": "FEmusic_charts", "params": chartsMore}}}}
+	}
+	return map[string]any{"musicCarouselShelfRenderer": map[string]any{"header": map[string]any{"musicCarouselShelfBasicHeaderRenderer": h}, "contents": items}}
 }
 
 var gotFeedback, created, added []string
@@ -109,9 +132,32 @@ func fakeYT(t *testing.T) *httptest.Server {
 			out = map[string]any{"responseContext": in, "actions": []any{map[string]any{"accountName": map[string]any{"runs": []any{map[string]any{"text": "Tester"}}}}}}
 		case ep == "browse" && body["browseId"] == "FEmusic_liked_videos":
 			out = map[string]any{"responseContext": in, "contents": map[string]any{"musicShelfRenderer": map[string]any{"contents": page(0, pageSize, "lib:100")}}}
+		case ep == "browse" && fakeSection[str(body, "browseId")] != nil:
+			out = fakeSection[str(body, "browseId")](r.URL.Query().Get("ctoken"))
+			if out == nil {
+				w.WriteHeader(500)
+				return
+			}
+			out["responseContext"] = in
 		case ep == "browse" && body["browseId"] == "VLLM":
 			// Liked: 50 songs, half of them in the library too
 			out = map[string]any{"responseContext": in, "contents": map[string]any{"musicPlaylistShelfRenderer": map[string]any{"contents": page(libSize-25, libSize+25, "")}}}
+		case ep == "browse" && body["browseId"] == "FEmusic_home":
+			out = map[string]any{"responseContext": in, "contents": []any{
+				ytShelf("Quick picks | 100%", "", page(8000, 8030, "")...),
+				ytShelf("Listen again", "", ytTwoRow("An Album", "MPREb_a", ""), ytTwoRow("A Mix", "VLRDTMAKmix", ""), ytTrack(8100))}}
+		case ep == "browse" && body["browseId"] == "FEmusic_explore":
+			nav := map[string]any{"musicNavigationButtonRenderer": map[string]any{"buttonText": map[string]any{"runs": []any{map[string]any{"text": "Charts"}}},
+				"clickCommand": map[string]any{"browseEndpoint": map[string]any{"browseId": "FEmusic_charts", "params": "ab%3D"}}}}
+			out = map[string]any{"responseContext": in, "contents": []any{map[string]any{"gridRenderer": map[string]any{"items": []any{nav}}},
+				ytShelf("Charts again", "ab%3D", ytTwoRow("Top 100", "VLPLtop", "")), ytShelf("Trending", "", ytTrack(8200))}}
+		case ep == "browse" && body["browseId"] == "FEmusic_charts":
+			if body["params"] != "ab%3D" {
+				t.Errorf("charts asked with %v", body["params"])
+			}
+			out = map[string]any{"responseContext": in, "contents": []any{ytShelf("Charts", "", ytTwoRow("Top 100", "VLPLtop", ""))}}
+		case ep == "browse" && (body["browseId"] == "MPREb_a" || body["browseId"] == "VLRDTMAKmix"):
+			out = map[string]any{"responseContext": in, "contents": map[string]any{"musicShelfRenderer": map[string]any{"contents": page(8300, 8310, "")}}}
 		case ep == "browse" && body["continuation"] != nil:
 			tok := body["continuation"].(string)
 			from, _ := strconv.Atoi(strings.TrimPrefix(tok, "lib:"))
@@ -176,6 +222,8 @@ func fakeYT(t *testing.T) *httptest.Server {
 			out = map[string]any{"status": "STATUS_SUCCEEDED"}
 		case ep == "like/like" || ep == "like/removelike":
 			out = map[string]any{}
+		case ep == "visitor_id":
+			out = map[string]any{"responseContext": map[string]any{"visitorData": "V"}}
 		default:
 			t.Errorf("fake YouTube: %s %v", ep, body)
 			w.WriteHeader(404)
@@ -210,6 +258,7 @@ func newRig(t *testing.T, capsWords string) *rig {
 	r.d.http, r.d.apiBase = srv.Client(), srv.URL
 	r.d.online = func() bool { return true }
 	r.d.rebuildClient()
+	t.Cleanup(r.d.loads.Wait) // else it writes library.json into the next test
 	return r
 }
 
@@ -231,7 +280,10 @@ func (r *rig) signIn() {
 		done := !r.d.loading
 		r.d.mu.Unlock()
 		if done {
-			return
+			// it is saved after that, in a moment
+			if _, err := os.Stat(r.d.path("library.json")); err == nil {
+				return
+			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -267,21 +319,21 @@ func readQueue(t *testing.T, tmp string) (seq string, start int, ids []string, s
 	return seq, start, ids, len(b)
 }
 
-// TestShuffleEverythingOnRepeat: a 3,225-song library shuffles whole, played in chunks that fit
+// TestShuffleLibraryOnRepeat: a 3,200-song library shuffles whole, played in chunks that fit
 // the firmware's 256 KB, every song once a round, and a new shuffle once the round is over.
-func TestShuffleEverythingOnRepeat(t *testing.T) {
+func TestShuffleLibraryOnRepeat(t *testing.T) {
 	r := newRig(t, "urls now fav pages window progress library")
 	r.signIn()
 	menu := r.do("menu")
-	if menu.Rows[1].Title != "Shuffle Library" || !strings.HasPrefix(menu.Rows[1].Subtitle, "3225 songs") {
-		t.Fatalf("menu %+v", menu.Rows[1])
+	if menu.Rows[0].Title != "Shuffle Library" || !strings.HasPrefix(menu.Rows[0].Subtitle, "3225 songs") || menu.Rows[1].Kind != "search" {
+		t.Fatalf("menu %+v", menu.Rows[:2])
 	}
-	if rep := r.do("shuffle", "all 0"); !strings.Contains(rep.Message, "on repeat") {
+	if rep := r.do("shuffle", "lib 0"); !strings.Contains(rep.Message, "on repeat") {
 		t.Fatalf("shuffle: %+v", rep)
 	}
 	for round := 1; round <= 2; round++ {
 		seen := map[string]bool{}
-		for chunks := 0; len(seen) < libSize+25; chunks++ {
+		for chunks := 0; len(seen) < libSize; chunks++ {
 			if chunks > 10 {
 				t.Fatalf("round %d: %d songs after 10 chunks", round, len(seen))
 			}
@@ -466,7 +518,7 @@ func TestSignedOutMenu(t *testing.T) {
 	for _, row := range m.Rows {
 		ops = append(ops, row.Kind+":"+row.URI)
 	}
-	if got := strings.Join(ops, " "); got != "search: list:favs list:downloads list:account list:settings" {
+	if got := strings.Join(ops, " "); got != "list:explore search: list:favs list:downloads list:account list:settings" {
 		t.Fatalf("menu %s", got)
 	}
 	if a := r.do("account"); a.Rows[0].URI != "signin" {
@@ -488,6 +540,9 @@ func TestSongMenuLibraryAndPlaylists(t *testing.T) {
 	}
 	if rep := r.do("lib", vid(9000)); rep.Message != "Saved to your library" || len(gotFeedback) != 1 || gotFeedback[0] != "ADD9000" {
 		t.Fatalf("save: %+v %v", rep, gotFeedback)
+	}
+	if s := r.do("ssongs", "found").Rows[2].Subtitle; !strings.HasPrefix(s, "In your library") || r.d.lib.Songs[0].ID != vid(9000) {
+		t.Errorf("after saving: %q, library starts with %s", s, r.d.lib.Songs[0].ID)
 	}
 	r.do("play", song.Context)
 	page := r.do("npsong")
@@ -514,4 +569,42 @@ func TestSongMenuLibraryAndPlaylists(t *testing.T) {
 	if rep := r.do("newpl", vid(9000), "Night"); len(created) != 2 || rep.Rows[0].Kind != "field" {
 		t.Errorf("new playlist with a song: %v %+v", created, rep)
 	}
+}
+
+// While the library loads each list counts its own songs: those in both aren't counted twice.
+func TestLoadingCounts(t *testing.T) {
+	r := newRig(t, "urls")
+	r.signIn()
+	r.d.mu.Lock()
+	r.d.loading, r.d.loadLiked, r.d.loadN = true, true, 40
+	r.d.mu.Unlock()
+	rows := r.do("menu").Rows[4:] // after the shuffle, Search, Home and Explore
+	if rows[0].Title != "Songs" || rows[0].Subtitle != "3200 songs" || rows[1].Subtitle != "Updating… 40" {
+		t.Fatalf("Songs %q, Liked Songs %q", rows[0].Subtitle, rows[1].Subtitle)
+	}
+}
+
+// cookies.txt (Q2 Sync's sign-in) stays on the card when the network fails, goes once YouTube
+// answered, whether it took it or not.
+func TestCookiesFileKeptWithoutNetwork(t *testing.T) {
+	r := newRig(t, "urls")
+	good := r.d.apiBase
+	r.d.apiBase = "http://127.0.0.1:1" // nothing answers there
+	r.d.rebuildClient()
+	p := filepath.Join(r.dir, "cookies.txt")
+	os.WriteFile(p, []byte("SAPISID=abc; SID=z"), 0o644)
+	r.do("menu")
+	if _, err := os.Stat(p); err != nil || r.d.signedIn() {
+		t.Fatalf("cookies.txt gone without a network (%v)", err)
+	}
+	r.d.cardTry = time.Time{}
+	refuse := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(401) }))
+	defer refuse.Close()
+	r.d.apiBase = refuse.URL
+	r.do("menu")
+	if _, err := os.Stat(p); err == nil {
+		t.Fatal("cookies.txt that YouTube refused is still there")
+	}
+	r.d.apiBase = good
+	r.signIn()
 }

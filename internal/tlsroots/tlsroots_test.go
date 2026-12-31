@@ -2,6 +2,8 @@ package tlsroots
 
 import (
 	"crypto/x509"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -189,5 +191,28 @@ func TestNowWaitsForFetch(t *testing.T) {
 	}
 	if !Known() {
 		t.Fatal("Known() false once the Date was read")
+	}
+}
+
+// A server met before takes a short handshake, even after its connection is gone.
+func TestSessionsResumed(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, r.TLS.DidResume)
+	}))
+	defer srv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	c := &http.Client{Transport: transport(roots, 5*time.Second)}
+	for _, want := range []string{"false", "true"} {
+		res, err := c.Get(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		c.CloseIdleConnections()
+		if string(b) != want {
+			t.Errorf("resumed: %s, want %s", b, want)
+		}
 	}
 }

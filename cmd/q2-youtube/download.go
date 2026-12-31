@@ -170,6 +170,13 @@ func (dl *downloader) run(stop <-chan struct{}) {
 		dl.mu.Unlock()
 		path, err := dl.fetch(ctx, cur)
 		cancel()
+		if errors.Is(err, context.Canceled) {
+			select {
+			case <-stop: // the app is ending: the song stays first in downloads.json for the next start
+				return
+			default:
+			}
+		}
 		dl.mu.Lock()
 		dl.cancel = nil
 		pause := time.Duration(0)
@@ -334,13 +341,15 @@ func (dl *downloader) fetchTo(ctx context.Context, c *yt.Client, st yt.Stream, i
 	defer f.Close()
 	var buf bytes.Buffer
 	for pos := int64(0); pos < size; {
-		if err := dl.d.fetchRange(ctx, &st, id, "m4a", pos, min(pos+chunk-1, size-1), &buf); err != nil {
+		buf.Reset()
+		n, err := dl.d.fetchRange(ctx, &st, size, id, "m4a", pos, min(pos+chunk-1, size-1), func(p []byte) { buf.Write(p) })
+		if err != nil {
 			return err
 		}
 		if _, err := f.Write(buf.Bytes()); err != nil {
 			return err
 		}
-		pos += int64(buf.Len())
+		pos += n
 		dl.mu.Lock()
 		dl.got = pos
 		dl.mu.Unlock()

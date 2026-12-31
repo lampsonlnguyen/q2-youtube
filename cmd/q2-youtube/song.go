@@ -195,6 +195,9 @@ func (d *daemon) songPage(t yt.Track) q2spot.Reply {
 	if d.signedIn() {
 		rows = append(rows, list("addto", "Add to Playlist…", "", t.ID))
 	}
+	if q, ok := d.quality.of(t.ID); ok {
+		rows = append(rows, info("Received: "+q.String(), q.measured(t.Seconds)))
+	}
 	return q2spot.Reply{Rows: rows}
 }
 
@@ -209,7 +212,7 @@ func (d *daemon) songActions(t yt.Track) []q2spot.Row {
 		like.Title = remove
 	}
 	rows := []q2spot.Row{act("radio", "Start Radio", "Music like this", t.ID), like}
-	if d.signedIn() && (t.LibAdd != "" || t.LibRemove != "") {
+	if d.signedIn() {
 		lib := act("lib", "Save to Library", "", t.ID)
 		if d.inLibrary(t) {
 			lib.Title = "Remove from Library"
@@ -224,6 +227,14 @@ func (d *daemon) songActions(t yt.Track) []q2spot.Row {
 
 // setLibrary saves the song to the library or takes it out, with the list's token for it.
 func (d *daemon) setLibrary(t yt.Track, on bool) q2spot.Reply {
+	c, _ := d.yt()
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	t, err := c.WithLibraryTokens(ctx, t)
+	if err != nil {
+		d.noteErr(err)
+		return q2spot.Fail(q2spot.Error, errText(err))
+	}
 	tok := t.LibRemove
 	if on {
 		tok = t.LibAdd
@@ -231,9 +242,6 @@ func (d *daemon) setLibrary(t yt.Track, on bool) q2spot.Reply {
 	if tok == "" {
 		return q2spot.Fail(q2spot.Unavailable, "YouTube Music offers no library button for this song")
 	}
-	c, _ := d.yt()
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	defer cancel()
 	if err := c.Feedback(ctx, tok); err != nil {
 		return q2spot.Fail(q2spot.Error, errText(err))
 	}
@@ -242,6 +250,16 @@ func (d *daemon) setLibrary(t yt.Track, on bool) q2spot.Reply {
 		d.inLib = map[string]bool{}
 	}
 	d.inLib[t.ID] = on
+	songs := make([]yt.Track, 0, len(d.lib.Songs)+1) // in Songs and the shuffle at once
+	if on {
+		songs = append(songs, t)
+	}
+	for _, x := range d.lib.Songs {
+		if x.ID != t.ID {
+			songs = append(songs, x)
+		}
+	}
+	d.lib.Songs = songs
 	d.lib.At = time.Time{} // Songs is fetched again the next time it is shown
 	d.mu.Unlock()
 	if on {

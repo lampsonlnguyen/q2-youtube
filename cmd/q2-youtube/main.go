@@ -6,12 +6,14 @@
 package main
 
 import (
+	"errors"
 	"flag"
+	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -26,7 +28,7 @@ func main() {
 	card := flag.String("card", "/mnt/mmc", "the card's root")
 	tmp := flag.String("tmp", "/tmp", "where the firmware's files and the socket live")
 	flag.Parse()
-	debug.SetMemoryLimit(40 << 20) // the Q2 has little RAM beside demo and no swap
+	tuneMemory()
 	q2.SetupLog("q2-" + appID)
 	q2.Card = *card
 	log.Print("start ", version)
@@ -34,16 +36,24 @@ func main() {
 	os.Remove(filepath.Join(*dir, "companion-url")) // 1.x's PC companion, gone in 2.0
 
 	d := newDaemon(*dir, *card, *tmp)
-	sock := filepath.Join(*tmp, "q2-"+appID+".browse.sock")
+	d.cardLog("started")
+	sock := d.sockFile()
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	go func() { <-sig; d.shutdown(); os.Remove(sock); os.Exit(0) }()
 
 	// The relay first: Q2 Pod's "wake" starts the app for a queued song and waits for the socket,
 	// so the relay must already listen once the socket answers.
+	d.linked.Store(btLinked()) // known before the first song
 	d.startRelay()
 	go d.dl.run(d.stop)
+	go d.getReady(d.stop)
 	go q2.Every(2*time.Second, d.stop, d.q.tick)
+	go q2.Every(time.Second, d.stop, d.showQuality)
+	bt := &btWatch{}
+	go q2.Every(2*time.Second, d.stop, func() { d.watchBluetooth(bt) })
+	mem := &memWatch{}
+	go q2.Every(3*time.Second, d.stop, func() { d.watchMemory(mem, memFree(), time.Now()) })
 	go q2.Every(5*time.Second, d.stop, d.takeFavs)
 	go q2.Every(30*time.Second, d.stop, func() {
 		if d.idle(time.Now()) {
@@ -52,6 +62,10 @@ func main() {
 			os.Remove(sock)
 			os.Exit(0)
 		}
+	})
+	up := d.newUpdater()
+	go q2.Every(3*time.Second, d.stop, func() {
+		up.check(d.canRestart, d.shutdown)
 	})
 	log.Fatal(q2spot.Serve(sock, d.handle))
 }
@@ -88,4 +102,34 @@ func keepCrash(dir, tmp string) {
 		f.Close()
 	}
 	os.Remove(p)
+}
+
+const cardLogMax = 64 << 10
+
+// cardLog adds a line to the card's log.txt, where the user can find it: why a song stopped or was
+// slow to start. Never an address or a cookie. Past cardLogMax the file starts again.
+func (d *daemon) cardLog(format string, args ...any) {
+	p := d.path("log.txt")
+	if q2.OnCard(p) && !q2.CardMounted() {
+		return
+	}
+	mode := os.O_WRONLY | os.O_CREATE | os.O_APPEND
+	if st, err := os.Stat(p); err == nil && st.Size() > cardLogMax {
+		mode = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	}
+	f, err := os.OpenFile(p, mode, 0o644)
+	if err != nil {
+		return
+	}
+	fmt.Fprintf(f, "%s %s "+format+"\n", append([]any{time.Now().UTC().Format(time.RFC3339), version}, args...)...)
+	f.Close()
+}
+
+// noAddress is err without the address a failed request's error carries (a stream's holds the Q2's IP).
+func noAddress(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Op + ": " + ue.Err.Error()
+	}
+	return err.Error()
 }

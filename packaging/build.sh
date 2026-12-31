@@ -13,6 +13,6 @@ rm -rf "$R" dist/q2-youtube-*.zip
 mkdir -p "$R"
 CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat \
     go build -trimpath -ldflags='-s -w -buildid=' -o "$R/q2-youtube" ./cmd/q2-youtube
-cp packaging/run packaging/q2app packaging/icon.png packaging/icon-40.png packaging/pane.png "$R/"
+cp packaging/run packaging/q2app packaging/icon.png packaging/icon-40.png packaging/pane.png packaging/bar-128.png packaging/bar-opus.png "$R/"
 cat NOTICE licenses/MIT-q2-ytmusic.txt LICENSE > "$R/LICENSES.txt"
 python3 -I packaging/package.py "$R" "dist/q2-youtube-v$VERSION.zip"

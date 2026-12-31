@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,7 +29,7 @@ const (
 
 // caps are the words of /tmp/q2-addon.caps this app uses (q2-pod's docs/internals.md#card-apps).
 type caps struct {
-	Pages, Window, Progress, Library, URLs, Fav, Now, Wake, WifiHold, Art, Field, Switch, Options bool
+	Pages, Window, Progress, Library, URLs, Fav, Now, Wake, WifiHold, Art, Field, Switch, Options, Sleep bool
 }
 
 func readCaps(path string) caps {
@@ -62,6 +63,8 @@ func readCaps(path string) caps {
 			c.Switch = true
 		case "options":
 			c.Options = true
+		case "sleep":
+			c.Sleep = true
 		}
 	}
 	return c
@@ -76,6 +79,14 @@ type settings struct {
 	NoPictures bool   `json:"nopictures"`
 }
 
+// stream is the format the relay is asked for: Compatibility Mode repackages AAC.
+func (s settings) stream() string {
+	if s.Compat {
+		return "m4a"
+	}
+	return s.Format
+}
+
 // auth is the saved sign-in, auth.json on the card (readable by the app alone).
 type auth struct {
 	Cookie   string `json:"cookie"`
@@ -84,13 +95,19 @@ type auth struct {
 	Account  string `json:"account,omitempty"`
 }
 
-// libCache is the library as last fetched, library.json on the card, so Shuffle Everything starts
+// libCache is the library as last fetched, library.json on the card, so Shuffle My Library starts
 // at once and works through a restart.
 type libCache struct {
 	At    time.Time  `json:"at"`
 	Songs []yt.Track `json:"songs"`
 	Liked []yt.Track `json:"liked"`
 }
+
+// cardRetry is how long a cookies.txt that couldn't be checked waits for another try.
+var cardRetry = 10 * time.Second
+
+// loadPause is the rest between the library's pages while a song streams.
+var loadPause = 3 * time.Second
 
 type cachedList struct {
 	title  string
@@ -111,24 +128,41 @@ type daemon struct {
 	streams   *yt.Streams
 	lib       libCache
 	loading   bool   // the library is being fetched
-	loadN     int    // songs fetched so far
+	loadN     int    // of Songs or, with loadLiked, of Liked Songs: fetched so far
+	loadLiked bool   // Songs is in, Liked Songs is being fetched
 	loadErr   string // the last fetch's failure
 	lists     map[string]*cachedList
-	pressed   string // the last op that asks for a second press (again)
+	pages     map[string]*cachedPage // Home, Explore and what they lead to (explore.go)
+	sections  map[string]*section    // the library's albums, artists and podcasts (library.go)
+	names     map[string]string      // the playlists those showed, by id
+	pressed   string                 // the last op that asks for a second press (again)
 	pressedAt time.Time
 	stateKV   map[string]map[string]string
+	quality   qualities      // what the relay gave the player (quality.go)
+	ahead     atomic.Int64   // bytes the relay holds for the player (ahead.go)
+	loads     sync.WaitGroup // library loads, library.json written too (the tests wait for them)
+	came      atomic.Int64   // bytes of songs that came from YouTube since the start
+	given     atomic.Int64   // and that the player took from the relay (stuck.go)
+	linked    atomic.Bool    // Bluetooth headphones are linked (bluetooth.go)
+	whole     atomic.Bool    // the song's last byte has come
+	asked     atomic.Int64   // when the player last asked for a song's bytes, in Unix ms
+	heard     heard          // what came of the song playing (heard.go)
+	pace      pace           // whether the song plays at its speed (pace.go)
 	state     *q2.State
 	likedSet  map[string]bool
 	inLib     map[string]bool // library changes made here since the library was fetched
 
-	problem string // the last song that wouldn't play, for Settings
+	problem string    // the last song that wouldn't play, for Settings
+	cardTry time.Time // when cookies.txt last failed for want of a network
 
 	signin *signin
 	store  *store
 	art    *artist
 	dl     *downloader
 	q      *queuer
+	heads  *heads
 	stop   chan struct{}
+	exit   func() // ends the process, for a stop asked for on the Q2 (stop.go)
 
 	used    atomic.Int64 // when the page or the player last asked for something (idle.go)
 	serving atomic.Int32 // songs being served
@@ -139,7 +173,7 @@ func newDaemon(dir, card, tmp string) *daemon {
 	d := &daemon{dir: dir, card: card, tmp: tmp, http: tlsroots.Client(30 * time.Second),
 		lists: map[string]*cachedList{}, stateKV: map[string]map[string]string{},
 		state: &q2.State{Path: filepath.Join(tmp, "q2-"+appID+".state")}, stop: make(chan struct{}),
-		online: func() bool { return q2.LocalIP() != "" }}
+		exit: func() { os.Exit(0) }, online: func() bool { return q2.LocalIP() != "" }}
 	os.MkdirAll(d.path(""), 0o755)
 	d.set = settings{Format: "m4a"}
 	readJSON(d.path("settings.json"), &d.set)
@@ -149,11 +183,13 @@ func newDaemon(dir, card, tmp string) *daemon {
 	readJSON(d.path("auth.json"), &d.au)
 	readJSON(d.path("library.json"), &d.lib)
 	d.store = newStore(d)
-	d.art = &artist{d: d, files: map[string]string{}}
+	d.art = &artist{d: d, files: map[string]string{}, one: make(chan struct{}, 1)}
 	d.rebuildClient()
 	d.signin = &signin{d: d}
 	d.dl = newDownloader(d)
-	d.q = &queuer{d: d}
+	d.q = &queuer{d: d, moved: make(chan struct{}, 1)}
+	d.heads = newHeads(d)
+	debug.FreeOSMemory() // library.json's text
 	d.touch()
 	return d
 }
@@ -217,6 +253,8 @@ func (d *daemon) setAuth(a auth) error {
 		d.lib = libCache{}
 		d.lists = map[string]*cachedList{}
 	}
+	d.pages = nil // another account's Home
+	d.sections = nil
 	d.rebuildClient()
 	d.mu.Unlock()
 	if a.Cookie == "" {
@@ -275,19 +313,30 @@ func (d *daemon) reloadLibrary() {
 		d.mu.Unlock()
 		return
 	}
-	d.loading, d.loadN, d.loadErr = true, 0, ""
+	d.loading, d.loadN, d.loadLiked, d.loadErr = true, 0, false, ""
 	c := d.client
 	d.mu.Unlock()
+	d.loads.Add(1)
 	go func() {
+		defer d.loads.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 		defer cancel()
-		progress := func(base int) func(int) {
-			return func(n int) { d.mu.Lock(); d.loadN = base + n; d.mu.Unlock() }
+		// each list counts its own: most liked songs are in Songs too, and would count twice
+		progress := func(liked bool) func(int) {
+			return func(n int) {
+				d.mu.Lock()
+				d.loadN, d.loadLiked = n, liked
+				d.mu.Unlock()
+				// thousands of songs are dozens of large pages: a song that streams meanwhile comes first
+				if d.serving.Load() > 0 {
+					time.Sleep(loadPause)
+				}
+			}
 		}
-		songs, err := c.LibrarySongs(ctx, 0, progress(0))
+		songs, err := c.LibrarySongs(ctx, 0, progress(false))
 		var liked []yt.Track
 		if err == nil {
-			liked, err = c.PlaylistTracks(ctx, "LM", 0, progress(len(songs)))
+			liked, err = c.PlaylistTracks(ctx, "LM", 0, progress(true))
 		}
 		d.mu.Lock()
 		d.loading = false
@@ -310,6 +359,7 @@ func (d *daemon) reloadLibrary() {
 		if err := writeJSON(d.path("library.json"), lib, 0o644); err != nil {
 			log.Printf("library.json: %v", err)
 		}
+		debug.FreeOSMemory() // the lists' JSON was several times their size
 		log.Printf("library: %d songs, %d liked", len(songs), len(liked))
 	}()
 }

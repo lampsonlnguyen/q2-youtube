@@ -120,14 +120,10 @@ func (c *Client) resolveWith(ctx context.Context, p Player, videoID, format stri
 	h.Set("Origin", ytOrigin)
 	h.Set("X-YouTube-Client-Name", strconv.Itoa(p.ID))
 	h.Set("X-YouTube-Client-Version", p.Version)
-	if v := c.visitorID(); v != "" {
-		h.Set("X-Goog-Visitor-Id", v)
-	}
-	resp, err := c.postJSON(ctx, c.YTBase+"/youtubei/v1/player?prettyPrint=false", h, body, "player")
+	resp, err := c.askPlayer(ctx, h, body, false)
 	if err != nil {
 		return Stream{}, err
 	}
-	c.learnVisitor(resp)
 	if st := str(resp, "playabilityStatus", "status"); st != "OK" {
 		why := str(resp, "playabilityStatus", "reason")
 		if why == "" {
@@ -284,6 +280,24 @@ func (s *Streams) Get(ctx context.Context, videoID, format string) (Stream, erro
 		s.mu.Unlock()
 		return st, err
 	}
+}
+
+// Cached is videoID's stream when Get would answer with it at once.
+func (s *Streams) Cached(videoID, format string) (Stream, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.cache[videoID+"/"+format]
+	return st, ok && time.Until(st.Expires) > 20*time.Minute
+}
+
+// Put keeps st as videoID's stream in format.
+func (s *Streams) Put(videoID, format string, st Stream) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cache == nil {
+		s.cache, s.wait = map[string]Stream{}, map[string]chan struct{}{}
+	}
+	s.cache[videoID+"/"+format] = st
 }
 
 // Forget drops videoID's stream, as when googlevideo refused it.

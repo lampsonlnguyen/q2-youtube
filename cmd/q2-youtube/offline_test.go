@@ -52,7 +52,7 @@ func sources(t *testing.T, r *rig) (start string, src []string) {
 func TestOfflinePlaysDownloads(t *testing.T) {
 	r, _ := offlineRig(t)
 	m := r.do("menu")
-	if m.Rows[1].URI != "saved" || !strings.HasPrefix(m.Rows[1].Subtitle, "No Wi-Fi") {
+	if m.Rows[0].URI != "saved" || !strings.HasPrefix(m.Rows[0].Subtitle, "No Wi-Fi") {
 		t.Fatalf("menu %+v", m.Rows)
 	}
 	p := r.do("saved")

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -20,7 +21,9 @@ import (
 // "<list key> <index>:<videoId>", and a held Play/Pause on it sends its Position, "hold" (a menu) or "dlone",
 // with that Context.
 // List keys: "fav" (Favorites), "hist" (Recently Played), "v:<search>" (videos), "s:<search>" (YouTube
-// Music's songs), and with an account "lib" (Songs), "liked" (Liked Songs), "all" (both) and "pl:<id>".
+// Music's songs), "pl:<id>" (a playlist), "al:<id>" (an album), "pod:<id>" (a podcast), "sh:<shelf>" (a
+// shelf's songs, explore.go), and with an account "lib" (Songs), "liked" (Liked Songs), "all" (both) and
+// "ar:<id>" (a library artist's songs).
 
 func info(title, sub string) q2spot.Row { return q2spot.Row{Kind: "info", Title: title, Subtitle: sub} }
 func act(op, title, sub, ctx string) q2spot.Row {
@@ -30,7 +33,7 @@ func list(op, title, sub, ctx string) q2spot.Row {
 	return q2spot.Row{Kind: "list", URI: op, Title: title, Subtitle: sub, Context: ctx}
 }
 
-var searchRow = q2spot.Row{Kind: "search", Title: "Search"}
+var searchRow = q2spot.Row{Kind: "search", Title: "Search", Subtitle: "A song or an artist"}
 
 func plural(n int, one string) string {
 	if n == 1 {
@@ -70,8 +73,7 @@ func (d *daemon) handle(req q2spot.Request) (r q2spot.Reply) {
 		d.signin.start()
 		return q2spot.Reply{Message: "Press again for the QR code"}
 	case "stop":
-		go func() { time.Sleep(300 * time.Millisecond); d.shutdown(); os.Exit(0) }()
-		return q2spot.Reply{}
+		return d.stopApp()
 	case "settings":
 		return d.settingsPage()
 	case "fmt", "compat", "find", "autoplay", "pictures", "reload", "signout", "forget":
@@ -98,6 +100,28 @@ func (d *daemon) handle(req q2spot.Request) (r q2spot.Reply) {
 		return d.download(req.Op == "dlall", req.Arg(0))
 	case "npsong", "hold", "radio", "like", "dlid":
 		return d.songOp(req)
+	case "home":
+		return d.browsePage(yt.HomeID, req.Arg(0))
+	case "explore":
+		return d.browsePage(yt.ExploreID, req.Arg(0))
+	case "page":
+		return d.browsePage(req.Arg(0), req.Arg(1))
+	case "shelf":
+		return d.shelfPage(req.Arg(0), req.Arg(1))
+	case "pl":
+		if !yt.ValidPlaylistID(req.Arg(0)) {
+			return q2spot.Fail(q2spot.Bad, "Bad request")
+		}
+		return d.trackPage("pl:"+req.Arg(0), req.Arg(1))
+	case "album", "podcast":
+		if !yt.ValidPage(req.Arg(0), "") {
+			return q2spot.Fail(q2spot.Bad, "Bad request")
+		}
+		key := "al:"
+		if req.Op == "podcast" {
+			key = "pod:"
+		}
+		return d.trackPage(key+req.Arg(0), req.Arg(1))
 	}
 	if !d.signedIn() {
 		return q2spot.Fail(q2spot.Login, "Sign in first")
@@ -109,11 +133,10 @@ func (d *daemon) handle(req q2spot.Request) (r q2spot.Reply) {
 		return d.trackPage("liked", req.Arg(0))
 	case "playlists":
 		return d.playlistsPage()
-	case "pl":
-		if !yt.ValidPlaylistID(req.Arg(0)) {
-			return q2spot.Fail(q2spot.Bad, "Bad request")
-		}
-		return d.trackPage("pl:"+req.Arg(0), req.Arg(1))
+	case "albums", "artists", "subs", "podcasts":
+		return d.sectionPage(req.Op, req.Arg(0))
+	case "artist":
+		return d.artistPage(req.Arg(0), req.Arg(1))
 	case "lib", "addto", "addpl", "newpl":
 		return d.songOp(req)
 	}
@@ -124,43 +147,72 @@ func (d *daemon) menu() q2spot.Reply {
 	if !d.signedIn() {
 		d.cardSignIn()
 	}
-	rows := []q2spot.Row{searchRow}
+	var rows []q2spot.Row
+	msg, favs, in := "", d.store.favs(), d.signedIn()
+	var lib libCache
+	var songs, liked string
+	if in {
+		d.signin.stop()
+		lib = d.library()
+		d.mu.Lock()
+		loading, n, onLiked, lerr := d.loading, d.loadN, d.loadLiked, d.loadErr
+		d.mu.Unlock()
+		all := everything(lib)
+		sub := plural(len(all), "song") + " · Songs and Liked"
+		songs, liked = plural(len(lib.Songs), "song"), plural(len(lib.Liked), "song")
+		switch {
+		case lerr != "":
+			sub = lerr
+		case loading && len(all) == 0 && onLiked:
+			sub = fmt.Sprintf("Loading Liked Songs… %d", n)
+		case loading && len(all) == 0:
+			sub = fmt.Sprintf("Loading your library… %d", n)
+		}
+		if loading {
+			msg = "refresh"
+			if onLiked {
+				liked = fmt.Sprintf("Updating… %d", n)
+			} else {
+				songs = fmt.Sprintf("Updating… %d", n)
+				if lib.At.IsZero() && len(lib.Liked) == 0 {
+					liked = "After Songs"
+				}
+			}
+		}
+		rows = append(rows, act("shuffle", "Shuffle Library", sub, "all 0"))
+	}
+	n, on := d.dl.count(), d.online()
+	switch {
+	case in:
+	case n > 0 && !on:
+		rows = append(rows, list("saved", "Downloaded Songs", "No Wi-Fi: these still play", ""))
+	default:
+		rows = append(rows, list("explore", "Explore", "New releases, charts, moods & genres", ""))
+	}
+	// Search second: as the first row, the firmware shows it only as a small glass in the title bar
+	rows = append(rows, searchRow)
 	if n := len(d.store.searches()); n > 0 {
 		rows = append(rows, list("searches", "Recent Searches", d.store.searches()[0], ""))
 	}
-	if n := d.dl.count(); n > 0 {
+	if n > 0 && (in || on) {
 		sub := plural(n, "song")
-		if !d.online() {
+		if !on {
 			sub = "No Wi-Fi: these still play"
 		}
 		rows = append(rows, list("saved", "Downloaded Songs", sub, ""))
 	}
-	msg, favs := "", d.store.favs()
-	if d.signedIn() {
-		d.signin.stop()
-		lib := d.library()
-		d.mu.Lock()
-		loading, n, lerr := d.loading, d.loadN, d.loadErr
-		d.mu.Unlock()
-		all := everything(lib)
-		sub := plural(len(all), "song") + " · Songs and Liked"
-		switch {
-		case lerr != "":
-			sub = lerr
-		case loading && len(all) == 0:
-			sub = fmt.Sprintf("Loading your library… %d", n)
-		case loading:
-			sub = fmt.Sprintf("Updating… %d", n)
-		}
-		if loading {
-			msg = "refresh"
-		}
-		rows = append(rows, act("shuffle", "Shuffle Library", sub, "all 0"),
-			list("songs", "Songs", plural(len(lib.Songs), "song"), ""),
-			list("liked", "Liked Songs", plural(len(lib.Liked), "song"), ""),
-			list("playlists", "Playlists", "From your account", ""))
+	if in {
+		rows = append(rows, list("home", "Home", "Picked for you", ""),
+			list("explore", "Explore", "New releases, charts, moods & genres", ""),
+			list("songs", "Songs", songs, ""),
+			list("liked", "Liked Songs", liked, ""),
+			list("playlists", "Playlists", "From your account", ""),
+			list("albums", "Albums", d.sectionCount("albums", "album"), ""),
+			list("artists", "Artists", d.sectionCount("artists", "artist"), ""),
+			list("subs", "Subscriptions", "Artists you follow", ""),
+			list("podcasts", "Podcasts", d.sectionCount("podcasts", "podcast"), ""))
 	}
-	if !d.signedIn() || len(favs) > 0 {
+	if !in || len(favs) > 0 {
 		sub := plural(len(favs), "song")
 		if len(favs) == 0 {
 			sub = "Tap the heart on Now Playing"
@@ -171,7 +223,7 @@ func (d *daemon) menu() q2spot.Reply {
 		rows = append(rows, list("recent", "Recently Played", h[0].Title, ""))
 	}
 	rows = append(rows, list("downloads", "Downloads", d.dl.summary(), ""))
-	if !d.signedIn() {
+	if !in {
 		rows = append(rows, list("account", "Account", "Optional: your library and playlists", ""))
 	}
 	rows = append(rows, list("settings", "Settings", "", ""))
@@ -232,6 +284,12 @@ func (d *daemon) cardSignIn() {
 	if err != nil || !d.online() { // it stays there until YouTube can be asked
 		return
 	}
+	d.mu.Lock()
+	wait := time.Since(d.cardTry) < cardRetry // the menu asks every 2 s
+	d.mu.Unlock()
+	if wait {
+		return
+	}
 	cookie, err := yt.NormalizeCookie(string(b))
 	if err != nil {
 		d.signin.fail("cookies.txt: " + err.Error())
@@ -241,6 +299,13 @@ func (d *daemon) cardSignIn() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if name, err := d.trySignIn(ctx, auth{Cookie: cookie, AuthUser: "0"}); err != nil {
+		if !errors.Is(err, yt.ErrSignedOut) { // no Wi-Fi yet, say: the cookies may be good, so they stay
+			d.mu.Lock()
+			d.cardTry = time.Now()
+			d.mu.Unlock()
+			d.signin.fail("Trying again soon: " + errText(err))
+			return
+		}
 		d.signin.fail("cookies.txt: " + errText(err))
 	} else {
 		log.Printf("signed in from cookies.txt as %s", name)
@@ -278,12 +343,15 @@ func (d *daemon) tracks(key string) (string, []yt.Track, error) {
 	}
 	lib := d.library()
 	switch key {
+	case "all":
+		return "Library", everything(lib), nil
 	case "lib":
 		return "Songs", lib.Songs, nil
 	case "liked":
 		return "Liked Songs", lib.Liked, nil
-	case "all":
-		return "Everything", everything(lib), nil
+	}
+	if strings.HasPrefix(key, "sh:") {
+		return d.shelfTracks(key[3:])
 	}
 	d.mu.Lock()
 	if l, ok := d.lists[key]; ok && time.Since(l.at) < listTTL {
@@ -305,6 +373,27 @@ func (d *daemon) tracks(key string) (string, []yt.Track, error) {
 		id := key[3:]
 		title = d.playlistTitle(id)
 		t, err = c.PlaylistTracks(ctx, id, 5000, nil)
+		if errors.Is(err, yt.ErrSignedOut) { // a public one opens without the sign-in
+			if pub, perr := c.Anonymous().PlaylistTracks(ctx, id, 5000, nil); perr == nil && len(pub) > 0 {
+				t, err = pub, nil
+			}
+		}
+	case strings.HasPrefix(key, "al:"):
+		title, t, err = c.AlbumTracks(ctx, key[3:])
+		if errors.Is(err, yt.ErrSignedOut) {
+			title, t, err = c.Anonymous().AlbumTracks(ctx, key[3:])
+		}
+	case strings.HasPrefix(key, "ar:"):
+		title = d.nameOf(key[3:], "Artist")
+		t, err = c.ArtistTracks(ctx, key[3:])
+	case strings.HasPrefix(key, "pod:"):
+		title = d.nameOf(key[4:], "Podcast")
+		t, err = c.PodcastTracks(ctx, key[4:])
+		for i := range t { // the rows don't say whose they are
+			if t[i].Artist == "" {
+				t[i].Artist = title
+			}
+		}
 	case strings.HasPrefix(key, "v:"):
 		title = key[2:]
 		t, err = c.SearchVideos(ctx, key[2:])
@@ -319,11 +408,8 @@ func (d *daemon) tracks(key string) (string, []yt.Track, error) {
 		return title, nil, err
 	}
 	d.mu.Lock()
-	if len(d.lists) > 30 {
-		d.lists = map[string]*cachedList{}
-	}
 	if len(t) > 0 { // an empty answer isn't kept: the next look asks again
-		d.lists[key] = &cachedList{title: title, tracks: t, at: time.Now()}
+		d.keepList(key, &cachedList{title: title, tracks: t, at: time.Now()})
 	}
 	d.mu.Unlock()
 	return title, t, nil
@@ -341,6 +427,9 @@ func (d *daemon) playlistTitle(id string) string {
 	}
 	if id == "LM" {
 		return "Liked Music"
+	}
+	if t := d.names[id]; t != "" {
+		return t
 	}
 	return "Playlist"
 }
@@ -447,19 +536,14 @@ func (d *daemon) trackPage(key, cursor string) q2spot.Reply {
 		}
 		return q2spot.Reply{Rows: []q2spot.Row{info("No songs here", "")}}
 	}
-	c := d.caps()
-	hold := "dlone"
-	if c.Options {
-		hold = "hold"
+	hold := d.holdOp()
+	var mine map[string]bool
+	if isSearch(key) && d.signedIn() {
+		mine = d.librarySet()
 	}
 	rows := make([]q2spot.Row, len(tracks))
 	for i, t := range tracks {
-		sub := subtitle(t)
-		if !isSaved(key) && d.dl.has(t.ID) {
-			sub = "Downloaded · " + sub
-		}
-		rows[i] = q2spot.Row{Kind: "action", URI: "play", Title: t.Title, Subtitle: sub,
-			Context: key + " " + strconv.Itoa(i) + ":" + t.ID, Position: hold}
+		rows[i] = d.songRow(key, i, t, hold, mine)
 	}
 	if !isSearch(key) && !strings.HasPrefix(key, "ds:") {
 		lead = []q2spot.Row{act("shuffle", "Shuffle", plural(len(tracks), "song"), key+" 0")}
@@ -467,20 +551,26 @@ func (d *daemon) trackPage(key, cursor string) q2spot.Reply {
 			lead = append(lead, act("dlall", "Download All", "To the card, for playing offline", key+" 0"))
 		}
 	}
-	r := d.paged(lead, rows, cursor)
-	if c.Art && !d.settings().NoPictures {
-		var shown []q2spot.Row
-		var of []yt.Track
-		for _, row := range r.Rows {
-			if row.URI == "play" {
-				if _, i, _, ok := listArg(row.Context); ok && i < len(tracks) {
-					shown, of = append(shown, row), append(of, tracks[i])
-				}
-			}
-		}
-		d.art.forRows(shown, of)
+	if id, ok := strings.CutPrefix(key, "ar:"); ok {
+		lead = append(lead, list("page", "Artist's Page", "Albums, top songs and more", strings.TrimPrefix(id, "MPLA")))
 	}
+	r := d.paged(lead, rows, cursor)
+	of := map[string]yt.Track{}
+	for _, row := range r.Rows {
+		if _, i, _, ok := listArg(row.Context); ok && row.URI == "play" && i < len(tracks) {
+			of[row.Context] = tracks[i]
+		}
+	}
+	d.pictures(r.Rows, of)
 	return r
+}
+
+// holdOp is what a held Play/Pause on a song asks for: its menu, where the firmware shows one.
+func (d *daemon) holdOp() string {
+	if d.caps().Options {
+		return "hold"
+	}
+	return "dlone"
 }
 
 // Long lists: on Q2 Pod with "window" a window of winRows rows at a time (the firmware fetches its
@@ -630,19 +720,14 @@ func (d *daemon) startRadio(t yt.Track, instead []yt.Track) q2spot.Reply {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c, streams := d.yt()
-	go func() { // its stream meanwhile, so the wait for the radio costs nothing
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		if d.dl.has(t.ID) {
-			return
-		}
-		s := d.settings()
-		if s.Compat {
-			s.Format = "m4a"
-		}
-		streams.Get(ctx, t.ID, s.Format)
-	}()
+	c, _ := d.yt()
+	if !d.dl.has(t.ID) {
+		go func() { // it gets ready meanwhile, so the wait for the radio costs nothing
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			d.heads.get(ctx, t.ID, d.settings().stream(), false)
+		}()
+	}
 	more, err := c.Radio(ctx, t.ID)
 	if err != nil {
 		log.Printf("radio of %s: %v", t.ID, err)
@@ -719,10 +804,11 @@ func (d *daemon) settingsPage() q2spot.Reply {
 	}
 	rows = append(rows, act("fmt", "Stream Format", format, ""), toggle(c, "compat", "Compatibility Mode", s.Compat))
 	if a.Cookie != "" {
-		rows = append(rows, act("reload", "Refresh Library", plural(len(everything(lib)), "song")+" · "+ago(lib.At), ""),
+		rows = append(rows, act("reload", "Refresh Library", plural(len(lib.Songs), "song")+" · "+ago(lib.At), ""),
 			act("signout", "Sign Out", a.Account, ""))
 	}
-	rows = append(rows, act("forget", "Clear History", "Recently Played and Recent Searches", ""))
+	rows = append(rows, act("forget", "Clear History", "Recently Played and Recent Searches", ""),
+		act("stop", "Stop YouTube", "Pauses its music and frees its memory", ""))
 	if problem != "" {
 		rows = append(rows, info("Last playback problem", problem))
 	}
@@ -776,6 +862,7 @@ func (d *daemon) settingsOp(op string) q2spot.Reply {
 		if !d.waitOnline() {
 			return q2spot.Fail(q2spot.Offline, "Needs Wi-Fi")
 		}
+		d.forgetSections()
 		d.reloadLibrary()
 		return q2spot.Reply{Message: "Refreshing your library"}
 	case "signout":

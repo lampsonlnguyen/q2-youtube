@@ -3,6 +3,7 @@ package yt
 import (
 	"context"
 	"net/http"
+	"reflect"
 	"testing"
 )
 
@@ -50,7 +51,7 @@ func TestSearchVideos(t *testing.T) {
 	if l[0].ID != id(1) || l[0].Artist != "Chan" || l[0].Seconds != 36001 {
 		t.Errorf("%+v", l[0])
 	}
-	if want := (Track{ID: id(3), Title: "New shape", Artist: "Maker", Seconds: 245, Thumb: "https://i.ytimg.com/x.jpg"}); l[1] != want {
+	if want := (Track{ID: id(3), Title: "New shape", Artist: "Maker", Seconds: 245, Thumb: "https://i.ytimg.com/x.jpg"}); !reflect.DeepEqual(l[1], want) {
 		t.Errorf("%+v", l[1])
 	}
 }

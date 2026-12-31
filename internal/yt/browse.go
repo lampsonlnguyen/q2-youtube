@@ -22,6 +22,8 @@ type Track struct {
 	LibAdd    string `json:"la,omitempty"`
 	LibRemove string `json:"lr,omitempty"`
 	InLib     bool   `json:"il,omitempty"`
+
+	artists, artistIDs []string // each artist and their page, for Search
 }
 
 // Playlist is a playlist in the library.
@@ -107,6 +109,7 @@ func parseTrack(r map[string]any) (Track, bool) {
 			switch pt := pageType(run); {
 			case pt == pageArtist || pt == pageUser:
 				artists = append(artists, text)
+				t.artistIDs = append(t.artistIDs, str(run, "navigationEndpoint", "browseEndpoint", "browseId"))
 			case pt == pageAlbum:
 				if t.Album == "" {
 					t.Album = text
@@ -121,7 +124,7 @@ func parseTrack(r map[string]any) (Track, bool) {
 			}
 		}
 	}
-	t.Artist = strings.Join(artists, ", ")
+	t.Artist, t.artists = strings.Join(artists, ", "), artists
 	if t.Artist == "" {
 		for _, p := range plain {
 			if p != "Song" && p != "Video" && p != "Episode" && !strings.HasSuffix(p, " views") && !strings.HasSuffix(p, " plays") {
@@ -181,6 +184,12 @@ func parsePage(resp map[string]any) page {
 			} else if pl, ok := parseListPlaylist(r); ok && !seen[pl.ID] {
 				seen[pl.ID] = true
 				p.playlists = append(p.playlists, pl)
+			}
+			return false
+		}
+		if r := asMap(m["musicMultiRowListItemRenderer"]); r != nil {
+			if t, ok := parseEpisode(r); ok {
+				p.tracks = append(p.tracks, t)
 			}
 			return false
 		}
@@ -303,23 +312,13 @@ func (c *Client) Playlists(ctx context.Context) ([]Playlist, error) {
 	return l, nil
 }
 
-// SearchSongs is the songs YouTube Music finds for q.
-func (c *Client) SearchSongs(ctx context.Context, q string) ([]Track, error) {
-	return c.searchMusic(ctx, q, searchSongs)
-}
-
+// searchMusic is what YouTube Music finds for q with one of its filters.
 func (c *Client) searchMusic(ctx context.Context, q, params string) ([]Track, error) {
 	resp, err := c.music(ctx, "search", map[string]any{"query": q, "params": params}, "")
 	if err != nil {
 		return nil, err
 	}
-	p := parsePage(resp)
-	if p.next != "" && len(p.tracks) < 40 {
-		if more, err := c.music(ctx, "search", map[string]any{"continuation": p.next}, ""); err == nil {
-			p.tracks = append(p.tracks, parsePage(more).tracks...)
-		}
-	}
-	return p.tracks, nil
+	return parsePage(resp).tracks, nil
 }
 
 // Account is the signed-in account's name; ErrSignedOut when YouTube doesn't take the cookies.

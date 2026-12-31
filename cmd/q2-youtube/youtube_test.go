@@ -112,8 +112,8 @@ func TestWithoutAccount(t *testing.T) {
 	if !d2.liked(vid(503)) || len(d2.store.history()) != 2 || d2.store.searches()[0] != "live set" {
 		t.Error("not kept")
 	}
-	if m := r.do("menu"); m.Rows[1].Subtitle != "live set" {
-		t.Errorf("recent searches %+v", m.Rows[1])
+	if m := r.do("menu"); m.Rows[2].Subtitle != "live set" {
+		t.Errorf("recent searches %+v", m.Rows[2])
 	}
 }
 
@@ -273,7 +273,7 @@ func TestProblemShown(t *testing.T) {
 	fault(t, func(w http.ResponseWriter, _ *http.Request) bool { w.WriteHeader(403); return true })
 	r.do("search", "x")
 	if res, err := http.Get(relayOf(t, r) + "/s/" + vid(500) + ".m4a"); err == nil {
-		if _, err := io.ReadAll(res.Body); err == nil {
+		if _, err := io.ReadAll(res.Body); err == nil && res.StatusCode == 200 {
 			t.Error("a song with no bytes ended well")
 		}
 	}

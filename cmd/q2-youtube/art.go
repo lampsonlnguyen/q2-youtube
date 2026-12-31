@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"image"
+	"image/color"
 	"image/draw"
 	"image/jpeg"
 	"io"
@@ -31,7 +32,7 @@ import (
 const (
 	artWait  = 2500 * time.Millisecond // how long a list waits for its pictures
 	artLoads = 6
-	artMax   = 600 // files kept; about 3 KB each
+	artMax   = 500 // files kept, a window of a long list and a little more; about 3 KB each, in memory
 )
 
 type artist struct {
@@ -40,6 +41,7 @@ type artist struct {
 	mu    sync.Mutex
 	files map[string]string // a row's file name → the video it shows
 	order []string
+	one   chan struct{} // held by the only fetch while a song streams
 }
 
 func (a *artist) dir() string { return filepath.Join(a.d.tmp, "q2-"+appID+".art") }
@@ -50,8 +52,26 @@ func artKey(uri, context string) string {
 	return fmt.Sprintf("%08x", h.Sum32())
 }
 
+// pictures gives the rows whose context is in of their pictures.
+func (d *daemon) pictures(rows []q2spot.Row, of map[string]yt.Track) {
+	if !d.caps().Art || d.settings().NoPictures {
+		return
+	}
+	var shown []q2spot.Row
+	var tracks []yt.Track
+	for _, row := range rows {
+		if t, ok := of[row.Context]; ok && row.URI != "shuffle" && row.URI != "dlall" {
+			shown, tracks = append(shown, row), append(tracks, t)
+		}
+	}
+	if len(shown) > 0 {
+		d.art.forRows(shown, tracks)
+	}
+}
+
 // forRows fetches the pictures of a reply's song rows, waiting at most artWait for them. tracks[i] is
-// rows[i]'s song.
+// rows[i]'s song. The firmware looks once, as the list is drawn, for which rows have a file, and reads
+// each as its row comes on screen: so a row whose picture isn't in yet gets a plain one meanwhile.
 func (a *artist) forRows(rows []q2spot.Row, tracks []yt.Track) {
 	os.MkdirAll(a.dir(), 0o755)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -65,9 +85,18 @@ func (a *artist) forRows(rows []q2spot.Row, tracks []yt.Track) {
 		if have {
 			continue
 		}
+		a.plain(key)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if a.d.serving.Load() > 0 { // a song streams: one at a time, so it keeps most of the Wi-Fi
+				select {
+				case a.one <- struct{}{}:
+					defer func() { <-a.one }()
+				case <-ctx.Done():
+					return
+				}
+			}
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
@@ -109,17 +138,35 @@ func (a *artist) row(ctx context.Context, key string, t yt.Track) error {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.keep(key, t.ID)
+	return nil
+}
+
+// plain gives a row without a picture the plain one.
+func (a *artist) plain(key string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	path := filepath.Join(a.dir(), key+".jpg")
+	if exists(path) {
+		return
+	}
+	if q2.WriteFile(path, plainCover()) == nil {
+		a.keep(key, "")
+	}
+}
+
+// keep notes that the row's file shows the video id. Called with a.mu held.
+func (a *artist) keep(key, id string) {
 	if _, ok := a.files[key]; !ok {
 		a.order = append(a.order, key)
 	}
-	a.files[key] = t.ID
+	a.files[key] = id
 	for len(a.order) > artMax {
 		old := a.order[0]
 		a.order = a.order[1:]
 		delete(a.files, old)
 		os.Remove(filepath.Join(a.dir(), old+".jpg"))
 	}
-	return nil
 }
 
 // thumb is a song's small square picture, from YouTube.
@@ -216,3 +263,27 @@ func (a *artist) clear() {
 	a.files, a.order = map[string]string{}, nil
 	os.RemoveAll(a.dir())
 }
+
+// plainCover stands for a cover that isn't in yet: a grey square with a note, for light and dark themes.
+var plainCover = sync.OnceValue(func() []byte {
+	const coverPx = 64
+	img := image.NewRGBA(image.Rect(0, 0, coverPx, coverPx))
+	in := func(x, y, cx, cy int) bool { // a note's head
+		dx, dy := x-cx, y-cy
+		return dx*dx*4+dy*dy*9 <= 144
+	}
+	for y := 0; y < coverPx; y++ {
+		for x := 0; x < coverPx; x++ {
+			c := color.RGBA{0x6e, 0x6e, 0x73, 255}
+			if in(x, y, 23, 44) || in(x, y, 41, 41) || // two heads, their stems and the beam
+				x >= 26 && x < 29 && y >= 20 && y < 44 || x >= 44 && x < 47 && y >= 17 && y < 41 ||
+				x >= 26 && x < 47 && y >= 20-(x-26)/7 && y < 26-(x-26)/7 {
+				c = color.RGBA{0xc7, 0xc7, 0xcc, 255}
+			}
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var b bytes.Buffer
+	jpeg.Encode(&b, img, &jpeg.Options{Quality: 88})
+	return b.Bytes()
+})

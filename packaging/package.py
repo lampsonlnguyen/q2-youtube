@@ -50,7 +50,7 @@ def main():
     app = staged/('q2-' + folder.lstrip('.'))
     app.write_bytes(mark_q2(bytearray(app.read_bytes())))
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
-        for name in ('q2app', 'icon.png', 'icon-40.png', 'pane.png', 'LICENSES.txt', 'run', app.name):  # the app last
+        for name in ('q2app', 'icon.png', 'icon-40.png', 'pane.png', 'bar-128.png', 'bar-opus.png', 'LICENSES.txt', 'run', app.name):  # the app last
             info = zipfile.ZipInfo(f'{folder}/{name}', STAMP)
             info.external_attr = (0o100000 | (0o755 if name in ('run', app.name) else 0o644)) << 16
             info.compress_type = zipfile.ZIP_DEFLATED

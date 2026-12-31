@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -75,6 +76,10 @@ type fake struct {
 func newFake(t *testing.T, h func(ep string, body map[string]any, r *http.Request) any) (*fake, *Client) {
 	f := &fake{t: t, h: h}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/visitor_id") { // asked before the first player request
+			json.NewEncoder(w).Encode(map[string]any{"responseContext": map[string]any{"visitorData": "V"}})
+			return
+		}
 		f.calls.Add(1)
 		var body map[string]any
 		b, _ := io.ReadAll(r.Body)
@@ -131,7 +136,8 @@ func TestLibrarySongsFollowsContinuations(t *testing.T) {
 	}
 	want := Track{ID: id(2), Title: "Two", Artist: "Artist B", Album: "Album B", Seconds: 3723,
 		Thumb: "https://lh3.googleusercontent.com/" + id(2) + "=w120-h120-l90-rj"}
-	if songs[1] != want {
+	songs[1].artists, songs[1].artistIDs = nil, nil // Search's own
+	if !reflect.DeepEqual(songs[1], want) {
 		t.Errorf("song 2 %+v, want %+v", songs[1], want)
 	}
 	if c.visitorID() != "VIS" {

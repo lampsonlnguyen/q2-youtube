@@ -12,13 +12,23 @@ It opens from **Streaming → YouTube** and needs Q2 Pod 2.0 or later.
 
 - **Search** all of YouTube (covers, live sets, mixes), or YouTube Music's songs. Each search has
   the other kind one press away, and recent searches are kept.
+- **Explore**, with no account: new releases, charts, moods and genres, and what's trending. Albums,
+  playlists and artists open from it.
+- **Artist search:** in YouTube Music's songs, an artist's name lists that artist's songs. Karaoke, tributes
+  and covers that say so are left out unless you search for them.
 - **Streaming** through the Q2's own player, with Now Playing, seeking and covers: 128 kbps AAC, or Opus.
 - **Autoplay.** A search result is followed by music like it, for as long as you listen.
 - **Favorites** with Now Playing's heart, and **Recently Played**.
 - **Downloads** as tagged M4A files in `YouTube/<Channel>/`, which the Q2's library scans in.
 - **Offline:** downloaded songs play without Wi-Fi, from the app or the Library (below).
 - **Hold Play/Pause** on a song for Start Radio, Favorite and Download. Now Playing's ⋯ has the same.
-- **An account, if you want one:** your YouTube Music library, Liked Songs and playlists.
+- **Quick skips and seeks:** the next songs are kept ready, and what came of a song stays in memory. A
+  dropped connection goes on from the same place.
+- **The quality you receive** (`128k` or `Opus`) shows beside Wi-Fi where there is room, and in full in Now
+  Playing's ⋯.
+- **An account, if you want one:** Home, your YouTube Music library, Liked Songs, playlists, albums, artists,
+  subscriptions and podcasts.
+- **Settings → Stop YouTube** pauses its music, ends the app and frees its memory.
 
 Live streams, Shorts and videos that need a sign-in or an age check don't play.
 
@@ -66,7 +76,11 @@ card could use it, so a secondary account is safer. Searching videos and streami
    [{"clientName":"VISIONOS","clientVersion":"1.02","clientId":101,"userAgent":"…","extra":{"deviceMake":"Apple"}}]
    ```
 
-The log is `/tmp/q2-youtube.log` on the Q2. Crashes are kept in `.youtube/userdata/log.txt`.
+The log is `/tmp/q2-youtube.log` on the Q2. `.youtube/userdata/log.txt` on the card has crashes, slow starts,
+songs that stopped partway, low memory and Bluetooth silences, without addresses or cookies.
+
+With Bluetooth headphones, q2-ytmusic reports that the sound can go silent after a seek or a skip in an online
+song. The cause isn't known. This app streams the same way, and takes Wi-Fi gently while headphones are linked.
 
 This uses YouTube's unofficial API. Playing or saving audio outside YouTube's own apps is against its
 terms of service.
@@ -95,6 +109,10 @@ Pull requests only build and test.
 | `internal/yt` | YouTube: search, radio, library, streams |
 | `cmd/q2-youtube/pages.go`, `song.go` | the Q2's pages and menus |
 | `cmd/q2-youtube/relay.go`, `queue.go` | the local relay the player streams from, and its queue |
+| `cmd/q2-youtube/heads.go`, `ahead.go`, `heard.go` | the next songs made ready, reading ahead, what came of a song |
+| `cmd/q2-youtube/explore.go`, `library.go` | Home and Explore, the library's sections |
+| `cmd/q2-youtube/pace.go`, `bluetooth.go`, `stuck.go`, `memory.go` | what goes in the card's log, and low memory |
+| `cmd/q2-youtube/update.go` | changing to a new version copied to the card |
 | `cmd/q2-youtube/download.go`, `art.go`, `store.go` | downloads, thumbnails, favorites and history |
 | `cmd/q2-youtube/offline.go` | playing downloads without Wi-Fi |
 | `packaging` | launcher, manifest, icons, build |
